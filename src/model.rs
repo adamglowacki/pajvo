@@ -152,7 +152,7 @@ impl FormField {
                         .min_by(|(_, a), (_, b)| {
                             let da = (a.center_x() - px).abs();
                             let db = (b.center_x() - px).abs();
-                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            da.total_cmp(&db)
                         })
                         .map(|(i, _)| i)?;
                     return Some(nearest);
@@ -445,13 +445,29 @@ impl DocumentModel {
 
 /// Sort fields top-to-bottom (grouping items within 8 pt vertically as one visual row), left-to-right.
 pub fn sort_fields_reading_order(fields: &mut [FormField]) {
+    if fields.len() <= 1 {
+        return;
+    }
     fields.sort_by(|a, b| {
         let ra = a.bounding_rect();
         let rb = b.bounding_rect();
-        if (ra.y - rb.y).abs() > 8.0 {
-            ra.y.partial_cmp(&rb.y).unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            ra.x.partial_cmp(&rb.x).unwrap_or(std::cmp::Ordering::Equal)
-        }
+        ra.y.total_cmp(&rb.y).then_with(|| ra.x.total_cmp(&rb.x))
     });
+
+    let mut row_start = 0;
+    while row_start < fields.len() {
+        let row_y = fields[row_start].bounding_rect().y;
+        let mut row_end = row_start + 1;
+        while row_end < fields.len() && (fields[row_end].bounding_rect().y - row_y) <= 8.0 {
+            row_end += 1;
+        }
+        if row_end - row_start > 1 {
+            fields[row_start..row_end].sort_by(|a, b| {
+                let ra = a.bounding_rect();
+                let rb = b.bounding_rect();
+                ra.x.total_cmp(&rb.x).then_with(|| ra.y.total_cmp(&rb.y))
+            });
+        }
+        row_start = row_end;
+    }
 }

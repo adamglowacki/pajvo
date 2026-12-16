@@ -104,47 +104,76 @@ fn extract_text_primitives(page: &PopplerPage, out: &mut PagePrimitives) {
         }
     }
 
-    // Group dot/underscore characters into horizontal runs.
+    // Group dot/underscore characters into horizontal runs using a strict total order on (x, bottom).
     dot_boxes.sort_by(|a, b| {
-        if (a.bottom() - b.bottom()).abs() > 3.0 {
-            a.bottom()
-                .partial_cmp(&b.bottom())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
-        }
+        a.x.total_cmp(&b.x)
+            .then_with(|| a.bottom().total_cmp(&b.bottom()))
     });
 
-    let mut i = 0;
-    while i < dot_boxes.len() {
-        let mut run = vec![dot_boxes[i]];
-        let mut j = i + 1;
-        while j < dot_boxes.len() {
-            let prev = *run.last().unwrap();
-            let curr = dot_boxes[j];
-            let same_y = (curr.bottom() - prev.bottom()).abs() <= 3.0;
-            let gap = curr.x - prev.right();
-            if same_y && gap >= -2.0 && gap <= 12.0 {
-                run.push(curr);
-                j += 1;
+    struct DotBoxRun {
+        x0: f64,
+        last_right: f64,
+        last_bottom: f64,
+        sum_bottom: f64,
+        count: usize,
+    }
+
+    let emit_run = |run: &DotBoxRun, out: &mut PagePrimitives| {
+        if run.count >= 4 && run.last_right - run.x0 >= 28.0 {
+            out.text_dot_lines.push(HSeg {
+                y: run.sum_bottom / run.count as f64,
+                x0: run.x0,
+                x1: run.last_right,
+                dashed: true,
+            });
+        }
+    };
+
+    let mut active: Vec<DotBoxRun> = Vec::new();
+    for b in dot_boxes {
+        let bottom = b.bottom();
+        let mut idx = 0;
+        while idx < active.len() {
+            if b.x - active[idx].last_right > 12.0 {
+                let finished = active.swap_remove(idx);
+                emit_run(&finished, out);
             } else {
-                break;
+                idx += 1;
             }
         }
-        if run.len() >= 4 {
-            let x0 = run.first().unwrap().x;
-            let x1 = run.last().unwrap().right();
-            if x1 - x0 >= 28.0 {
-                let avg_y = run.iter().map(|r| r.bottom()).sum::<f64>() / run.len() as f64;
-                out.text_dot_lines.push(HSeg {
-                    y: avg_y,
-                    x0,
-                    x1,
-                    dashed: true,
-                });
-            }
+
+        let best = active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, run)| {
+                let dy = (bottom - run.last_bottom).abs();
+                let gap = b.x - run.last_right;
+                if dy <= 3.0 && (-2.0..=12.0).contains(&gap) {
+                    Some((i, dy))
+                } else {
+                    None
+                }
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+
+        if let Some((i, _)) = best {
+            let run = &mut active[i];
+            run.last_right = run.last_right.max(b.right());
+            run.last_bottom = bottom;
+            run.sum_bottom += bottom;
+            run.count += 1;
+        } else {
+            active.push(DotBoxRun {
+                x0: b.x,
+                last_right: b.right(),
+                last_bottom: bottom,
+                sum_bottom: bottom,
+                count: 1,
+            });
         }
-        i = j;
+    }
+    for run in active {
+        emit_run(&run, out);
     }
 }
 
@@ -695,48 +724,160 @@ fn rect_has_printed_text(rect: Rect, text_rects: &[Rect]) -> bool {
 fn merge_h_segs(segs: &[HSeg]) -> Vec<HSeg> {
     let mut sorted = segs.to_vec();
     sorted.sort_by(|a, b| {
-        if (a.y - b.y).abs() > 1.5 {
-            a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal)
-        }
+        a.x0.total_cmp(&b.x0)
+            .then_with(|| a.y.total_cmp(&b.y))
+            .then_with(|| a.dashed.cmp(&b.dashed))
     });
 
+    struct HAcc {
+        y_sum: f64,
+        count: usize,
+        x0: f64,
+        x1: f64,
+        dashed: bool,
+    }
+
+    impl HAcc {
+        fn y(&self) -> f64 {
+            self.y_sum / self.count as f64
+        }
+    }
+
+    let mut active: Vec<HAcc> = Vec::new();
     let mut merged: Vec<HSeg> = Vec::new();
+
     for s in sorted {
-        if let Some(last) = merged.last_mut() {
-            if (last.y - s.y).abs() <= 1.5 && s.x0 <= last.x1 + 2.0 && last.dashed == s.dashed {
-                last.x1 = last.x1.max(s.x1);
-                last.y = (last.y + s.y) * 0.5;
-                continue;
+        let mut idx = 0;
+        while idx < active.len() {
+            if s.x0 > active[idx].x1 + 2.0 {
+                let done = active.swap_remove(idx);
+                merged.push(HSeg {
+                    y: done.y(),
+                    x0: done.x0,
+                    x1: done.x1,
+                    dashed: done.dashed,
+                });
+            } else {
+                idx += 1;
             }
         }
-        merged.push(s);
+
+        let best = active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, acc)| {
+                if acc.dashed == s.dashed && s.x0 <= acc.x1 + 2.0 {
+                    let dy = (acc.y() - s.y).abs();
+                    if dy <= 1.5 {
+                        return Some((i, dy));
+                    }
+                }
+                None
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+
+        if let Some((i, _)) = best {
+            let acc = &mut active[i];
+            acc.x1 = acc.x1.max(s.x1);
+            acc.y_sum += s.y;
+            acc.count += 1;
+        } else {
+            active.push(HAcc {
+                y_sum: s.y,
+                count: 1,
+                x0: s.x0,
+                x1: s.x1,
+                dashed: s.dashed,
+            });
+        }
     }
+
+    for done in active {
+        merged.push(HSeg {
+            y: done.y(),
+            x0: done.x0,
+            x1: done.x1,
+            dashed: done.dashed,
+        });
+    }
+
+    merged.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x0.total_cmp(&b.x0)));
     merged
 }
 
 fn merge_v_segs(segs: &[VSeg]) -> Vec<VSeg> {
     let mut sorted = segs.to_vec();
-    sorted.sort_by(|a, b| {
-        if (a.x - b.x).abs() > 1.5 {
-            a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            a.y0.partial_cmp(&b.y0).unwrap_or(std::cmp::Ordering::Equal)
-        }
-    });
+    sorted.sort_by(|a, b| a.y0.total_cmp(&b.y0).then_with(|| a.x.total_cmp(&b.x)));
 
+    struct VAcc {
+        x_sum: f64,
+        count: usize,
+        y0: f64,
+        y1: f64,
+    }
+
+    impl VAcc {
+        fn x(&self) -> f64 {
+            self.x_sum / self.count as f64
+        }
+    }
+
+    let mut active: Vec<VAcc> = Vec::new();
     let mut merged: Vec<VSeg> = Vec::new();
+
     for s in sorted {
-        if let Some(last) = merged.last_mut() {
-            if (last.x - s.x).abs() <= 1.5 && s.y0 <= last.y1 + 2.0 {
-                last.y1 = last.y1.max(s.y1);
-                last.x = (last.x + s.x) * 0.5;
-                continue;
+        let mut idx = 0;
+        while idx < active.len() {
+            if s.y0 > active[idx].y1 + 2.0 {
+                let done = active.swap_remove(idx);
+                merged.push(VSeg {
+                    x: done.x(),
+                    y0: done.y0,
+                    y1: done.y1,
+                });
+            } else {
+                idx += 1;
             }
         }
-        merged.push(s);
+
+        let best = active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, acc)| {
+                if s.y0 <= acc.y1 + 2.0 {
+                    let dx = (acc.x() - s.x).abs();
+                    if dx <= 1.5 {
+                        return Some((i, dx));
+                    }
+                }
+                None
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+
+        if let Some((i, _)) = best {
+            let acc = &mut active[i];
+            acc.y1 = acc.y1.max(s.y1);
+            acc.x_sum += s.x;
+            acc.count += 1;
+        } else {
+            active.push(VAcc {
+                x_sum: s.x,
+                count: 1,
+                y0: s.y0,
+                y1: s.y1,
+            });
+        }
     }
+
+    for done in active {
+        merged.push(VSeg {
+            x: done.x(),
+            y0: done.y0,
+            y1: done.y1,
+        });
+    }
+
+    merged.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y0.total_cmp(&b.y0)));
     merged
 }
 
@@ -773,7 +914,7 @@ fn extract_grid_boxes(h_segs: &[HSeg], v_segs: &[VSeg], out: &mut Vec<Rect>) {
                 })
                 .map(|v| v.x)
                 .collect();
-            xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            xs.sort_by(f64::total_cmp);
             xs.dedup_by(|a, b| (*a - *b).abs() <= 2.0);
 
             for pair in xs.windows(2) {
@@ -805,13 +946,7 @@ fn dedup_rects(rects: Vec<Rect>, tol: f64) -> Vec<Rect> {
 
 fn group_boxes_into_combs(page_index: usize, boxes: &[Rect]) -> Vec<FormField> {
     let mut sorted = boxes.to_vec();
-    sorted.sort_by(|a, b| {
-        if (a.y - b.y).abs() > 4.0 {
-            a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
-        }
-    });
+    sorted.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
 
     let mut used = vec![false; sorted.len()];
     let mut fields = Vec::new();
@@ -891,7 +1026,7 @@ fn detect_open_top_combs(
                     && (4.0..=30.0).contains(&tick_h)
             })
             .collect();
-        ticks.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        ticks.sort_by(|a, b| a.x.total_cmp(&b.x));
         ticks.dedup_by(|a, b| (a.x - b.x).abs() <= 2.0);
 
         if ticks.len() < 3 {
@@ -939,44 +1074,74 @@ fn group_dots_into_lines(dots: &[Dot]) -> Vec<HSeg> {
         return Vec::new();
     }
     let mut sorted = dots.to_vec();
-    sorted.sort_by(|a, b| {
-        if (a.y - b.y).abs() > 2.0 {
-            a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
-        }
-    });
+    sorted.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
 
+    struct DotRun {
+        x0: f64,
+        last_x: f64,
+        last_y: f64,
+        sum_y: f64,
+        count: usize,
+    }
+
+    let emit_run = |run: &DotRun, lines: &mut Vec<HSeg>| {
+        if run.count >= 5 && run.last_x - run.x0 >= 28.0 {
+            lines.push(HSeg {
+                y: run.sum_y / run.count as f64,
+                x0: run.x0,
+                x1: run.last_x,
+                dashed: true,
+            });
+        }
+    };
+
+    let mut active: Vec<DotRun> = Vec::new();
     let mut lines = Vec::new();
-    let mut i = 0;
-    while i < sorted.len() {
-        let mut run = vec![sorted[i]];
-        let mut j = i + 1;
-        while j < sorted.len() {
-            let prev = *run.last().unwrap();
-            let curr = sorted[j];
-            let dx = curr.x - prev.x;
-            if (curr.y - prev.y).abs() <= 2.0 && (1.5..=14.0).contains(&dx) {
-                run.push(curr);
-                j += 1;
+
+    for d in sorted {
+        let mut idx = 0;
+        while idx < active.len() {
+            if d.x - active[idx].last_x > 14.0 {
+                let finished = active.swap_remove(idx);
+                emit_run(&finished, &mut lines);
             } else {
-                break;
+                idx += 1;
             }
         }
-        if run.len() >= 5 {
-            let x0 = run.first().unwrap().x;
-            let x1 = run.last().unwrap().x;
-            if x1 - x0 >= 28.0 {
-                let avg_y = run.iter().map(|d| d.y).sum::<f64>() / run.len() as f64;
-                lines.push(HSeg {
-                    y: avg_y,
-                    x0,
-                    x1,
-                    dashed: true,
-                });
-            }
+
+        let best = active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, run)| {
+                let dx = d.x - run.last_x;
+                let dy = (d.y - run.last_y).abs();
+                if dy <= 2.0 && (1.5..=14.0).contains(&dx) {
+                    Some((i, dy))
+                } else {
+                    None
+                }
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+
+        if let Some((i, _)) = best {
+            let run = &mut active[i];
+            run.last_x = d.x;
+            run.last_y = d.y;
+            run.sum_y += d.y;
+            run.count += 1;
+        } else {
+            active.push(DotRun {
+                x0: d.x,
+                last_x: d.x,
+                last_y: d.y,
+                sum_y: d.y,
+                count: 1,
+            });
         }
-        i = j;
+    }
+
+    for run in active {
+        emit_run(&run, &mut lines);
     }
     lines
 }

@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use pajvo::analyzer::analyze_pdf;
+use pajvo::analyzer::{analyze_pdf, detect_fields_from_primitives, Dot, HSeg, PagePrimitives, VSeg};
 use pajvo::exporter::export_filled_pdf;
 use pajvo::fonts::AVAILABLE_FONTS;
-use pajvo::model::{DocumentModel, FieldKind, FormField, Rect};
+use pajvo::model::{sort_fields_reading_order, DocumentModel, FieldKind, FormField, Rect};
 use pajvo::poppler_ffi::PopplerDocument;
 use pajvo::text_fit::render_field_text;
 
@@ -257,4 +257,183 @@ fn detect_scanned_raster_pdf_via_fallback() {
     );
 
     let _ = std::fs::remove_file(&scanned_pdf);
+}
+
+#[test]
+fn staircase_primitives_never_violate_total_order_in_sort() {
+    // Adversarial staircase coordinates where consecutive items are within each
+    // tolerance threshold while endpoints exceed it and x decreases — a classic
+    // non-transitive cycle under tolerance-based `sort_by` comparators.
+    let mut prims = PagePrimitives::default();
+
+    for i in 0..40 {
+        let f = i as f64;
+        prims.dots.push(Dot {
+            x: 500.0 - f * 5.0,
+            y: 100.0 + f * 1.0,
+        });
+        prims.h_segs.push(HSeg {
+            y: 200.0 + f * 0.8,
+            x0: 400.0 - f * 6.0,
+            x1: 420.0 - f * 6.0,
+            dashed: i % 2 == 0,
+        });
+        prims.v_segs.push(VSeg {
+            x: 100.0 + f * 0.8,
+            y0: 400.0 - f * 6.0,
+            y1: 420.0 - f * 6.0,
+        });
+        prims.rects.push(Rect::new(450.0 - f * 8.0, 300.0 + f * 2.0, 14.0, 18.0));
+    }
+
+    // Also include a genuine horizontal dotted line and a 4-cell comb to ensure detection still works.
+    for i in 0..12 {
+        prims.dots.push(Dot {
+            x: 60.0 + i as f64 * 5.0,
+            y: 520.0 + if i % 2 == 0 { 0.0 } else { 0.4 },
+        });
+    }
+    for i in 0..4 {
+        prims.rects.push(Rect::new(60.0 + i as f64 * 16.0, 600.0, 16.0, 20.0));
+    }
+
+    let fields = detect_fields_from_primitives(0, &prims);
+    assert!(
+        fields
+            .iter()
+            .any(|f| matches!(&f.kind, FieldKind::Comb { boxes } if boxes.len() == 4)),
+        "Expected 4-cell comb to be detected alongside staircase primitives"
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|f| matches!(f.kind, FieldKind::Line { baseline_y, .. } if (baseline_y - 520.2).abs() < 2.0)),
+        "Expected horizontal dotted line to be detected alongside staircase dots"
+    );
+}
+
+#[test]
+fn sort_fields_reading_order_handles_staircase_without_panic() {
+    let mut fields: Vec<FormField> = (0..30)
+        .map(|i| FormField {
+            id: i as u64 + 1,
+            page_index: 0,
+            kind: FieldKind::Line {
+                x_start: 500.0 - i as f64 * 10.0,
+                x_end: 540.0 - i as f64 * 10.0,
+                baseline_y: 100.0 + i as f64 * 5.0,
+                max_height: 14.0,
+            },
+            text: String::new(),
+            font_index: 0,
+            auto_detected: true,
+        })
+        .collect();
+
+    sort_fields_reading_order(&mut fields);
+    assert_eq!(fields.len(), 30);
+
+    // Verify a clear two-row layout sorts top row left-to-right, then bottom row left-to-right.
+    let mut layout = vec![
+        FormField {
+            id: 1,
+            page_index: 0,
+            kind: FieldKind::FreeText {
+                x: 200.0,
+                baseline_y: 200.0,
+                max_width: 80.0,
+                font_size: 12.0,
+            },
+            text: String::new(),
+            font_index: 0,
+            auto_detected: false,
+        },
+        FormField {
+            id: 2,
+            page_index: 0,
+            kind: FieldKind::FreeText {
+                x: 220.0,
+                baseline_y: 100.0,
+                max_width: 80.0,
+                font_size: 12.0,
+            },
+            text: String::new(),
+            font_index: 0,
+            auto_detected: false,
+        },
+        FormField {
+            id: 3,
+            page_index: 0,
+            kind: FieldKind::FreeText {
+                x: 80.0,
+                baseline_y: 104.0,
+                max_width: 80.0,
+                font_size: 12.0,
+            },
+            text: String::new(),
+            font_index: 0,
+            auto_detected: false,
+        },
+        FormField {
+            id: 4,
+            page_index: 0,
+            kind: FieldKind::FreeText {
+                x: 80.0,
+                baseline_y: 202.0,
+                max_width: 80.0,
+                font_size: 12.0,
+            },
+            text: String::new(),
+            font_index: 0,
+            auto_detected: false,
+        },
+    ];
+    sort_fields_reading_order(&mut layout);
+    let ids: Vec<u64> = layout.iter().map(|f| f.id).collect();
+    assert_eq!(ids, vec![3, 2, 4, 1]);
+}
+
+#[test]
+fn staircase_text_dots_pdf_analyzes_without_panic() {
+    let tmp_dir = std::env::temp_dir().join("pajvo_test_run");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let pdf_path = tmp_dir.join("staircase_text_dots.pdf");
+
+    {
+        let surface = cairo::PdfSurface::new(595.0, 842.0, &pdf_path).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        let layout = pangocairo::functions::create_layout(&cr);
+        let mut desc = pango::FontDescription::new();
+        desc.set_family("Liberation Sans");
+        desc.set_absolute_size(11.0 * pango::SCALE as f64);
+        layout.set_font_description(Some(&desc));
+
+        // 30 dots in a staircase separated by 1.5 pt vertically with decreasing x.
+        layout.set_text(".");
+        for i in 0..30 {
+            cr.move_to(500.0 - i as f64 * 10.0, 100.0 + i as f64 * 1.5);
+            pangocairo::functions::show_layout(&cr, &layout);
+        }
+
+        // Plus a real dotted line below.
+        layout.set_text("........................................");
+        cr.move_to(60.0, 300.0);
+        pangocairo::functions::show_layout(&cr, &layout);
+
+        cr.show_page().unwrap();
+        surface.finish();
+    }
+
+    let poppler = PopplerDocument::open(&pdf_path).expect("open staircase PDF");
+    let pages = analyze_pdf(&pdf_path, &poppler).expect("analyze staircase PDF");
+    assert_eq!(pages.len(), 1);
+    assert!(
+        pages[0]
+            .fields
+            .iter()
+            .any(|f| matches!(f.kind, FieldKind::Line { .. })),
+        "Expected real dotted text line to be detected"
+    );
+
+    let _ = std::fs::remove_file(&pdf_path);
 }
