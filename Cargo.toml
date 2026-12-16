@@ -1,0 +1,21 @@
+[package]
+name = "pajvo"
+version = "0.1.0"
+edition = "2021"
+description = "GNOME 3 / GTK 3 visual PDF form filler"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1.0"
+cairo-rs = { version = "0.18", features = ["pdf"] }
+gdk = "0.18"
+gio = "0.18"
+glib = "0.18"
+gtk = { version = "0.18", features = ["v3_24"] }
+lopdf = "0.34"
+pango = "0.18"
+pangocairo = "0.18"
+unicode-segmentation = "1.12"
+
+[build-dependencies]
+pkg-config = "0.3"
