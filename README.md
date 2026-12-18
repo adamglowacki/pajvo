@@ -1,50 +1,98 @@
-# Pajvo User Manual
+<div align="center">
 
-**Pajvo** is a graphical desktop application for filling visual PDF forms, built with GTK 3 (compatible with GNOME 3) and packaged with Nix.
+# Pajvo
 
-Many PDF forms—such as printed or scanned government, tax, postal, and registration forms—contain no interactive PDF form metadata at all: they are purely visual pages with rows of character rectangles or dotted lines. Pajvo automatically detects these visual fields so you can type straight into them, keeps every character neatly centered inside its rectangle boundaries, and exports a crisp filled PDF without rasterizing the original document.
+**Fill visual PDF forms effortlessly — no interactive PDF metadata required.**
+
+A fast, native GNOME / GTK 3 desktop application written in Rust and packaged with Nix.
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](Cargo.toml)
+[![GTK 3](https://img.shields.io/badge/UI-GTK_3_%2F_GNOME-4a86cf.svg)](src/ui.rs)
+[![Nix Packaged](https://img.shields.io/badge/Packaged_with-Nix-5277c3.svg)](flake.nix)
+
+[Features](#why-pajvo) • [Live Demos](#interactive-editing--manual-tools) • [Try It Now](#try-it-in-30-seconds) • [User Guide](#user-guide) • [Shortcuts](#keyboard-shortcuts)
+
+<br />
+
+<img src="docs/assets/demo-fill-form.gif" alt="Pajvo automatically detecting character boxes, open combs, and dotted lines on a visual-only PDF form, filling them smoothly, and toggling field overlays off for print preview" width="900" />
+
+*Auto-detecting character rectangles, open-top combs, and dotted lines on a visual-only PDF — then hiding field highlights to preview the print-ready result.*
+
+</div>
 
 ---
 
-## Features at a Glance
+## Why Pajvo?
 
-* **Automatic visual form detection:** Detects closed character-box rows, open-top comb fields (`|_|_|_|`), dotted/dashed lines, text-dot lines (`......`), and standalone underlines—on both digital vector PDFs and scanned image-only PDFs.
-* **Exact character-in-box fitting:** Measures each character's actual glyph ink bounds so every letter (including wide letters like `W`/`M`, descenders like `g`/`y`, and accented characters like `Á`/`Č`/`ğ`) fits comfortably inside its box without touching borders.
-* **Curated bundled fonts:** Choose from 5 built-in fonts—including two monospaced options—bundled via Nix so on-screen preview and exported PDFs match identically.
-* **Manual field tools:** Easily add custom character-box combs, text lines, or freeform text anywhere auto-detection misses a field.
-* **Non-destructive PDF export:** Stamps only your filled text onto the original PDF with embedded font subsets, preserving original sharpness and layout.
+Government, tax, postal, banking, and registration PDFs are often **purely visual** — flat vector drawings or scanned pages with rows of character boxes, dotted lines, and printed checkboxes, with **zero** interactive AcroForm fields. Filling them usually means printing and handwriting, or painstakingly nudging text boxes in a drawing editor.
+
+**Pajvo solves this automatically.** Open any visual PDF form and Pajvo immediately detects its fields so you can click, press `Tab`, type naturally, and export a razor-sharp filled PDF without ever rasterizing the original pages.
+
+### Highlights
+
+| Capability | What Pajvo Does |
+| :--- | :--- |
+| **Automatic Visual Detection** | Detects closed character-box rows, open-top comb fields (`\|_\|_\|_\|`), single-cell boxes, vector dashed/dotted lines, text-period lines (`........`), standalone underlines, and checkboxes — with automatic raster fallback for scanned image-only PDFs. |
+| **Exact Glyph-Ink Fitting** | Measures each glyph's real ink bounds so wide letters (`W`, `M`, `Q`), descenders (`g`, `y`), and diacritics (`á`, `Č`, `ğ`, `ü`, `Ł`) sit dead-center inside their boxes without touching a single border. |
+| **Direct Field Manipulation** | Click to type or toggle crossmark checkboxes, drag any field to move (or nudge with `Alt+Arrows`), resize with 8 interactive handles, adjust per-field font size (`A−` / `Auto` / `A+`), and rely on full `Undo` / `Redo`. |
+| **Curated Bundled Fonts** | 5 crisp fonts bundled via Nix (including monospaced and condensed options) so on-screen previews and exported PDFs match pixel-for-pixel. |
+| **Non-Destructive Vector Export** | Stamps only your text and crossmarks onto the original PDF with embedded font subsets and atomic writes — preserving original vector sharpness and never overwriting your source file. |
 
 ---
 
-## Building and Running
+## Precision Glyph Fitting
 
-### Build with Nix (recommended)
+Character-box forms punish naive text rendering: wide letters collide with box walls, descenders clip bottom edges, and accented characters get cut off. Pajvo inspects each character's actual rendered ink bounding box to center and fit every glyph cleanly inside its cell across both monospaced and proportional fonts:
+
+<div align="center">
+
+<img src="docs/assets/glyph-centering.png" alt="Close-up at 235% zoom showing W, M, g, y, á, Č, ğ, I, Q, ü, Ł, -, 0, 9 centered cleanly inside character boxes in both Liberation Mono and Liberation Sans" width="640" />
+
+*235% zoom close-up: **Liberation Mono** (top) and **Liberation Sans** (bottom) — wide glyphs, descenders, and international accents stay centered with comfortable breathing room.*
+
+</div>
+
+---
+
+## Interactive Editing & Manual Tools
+
+Need to tweak typography, add a checkmark, place a freeform note, or adjust an unusual layout? Everything is one click away in the header bar and compact tool strip — with live visual feedback and full undo/redo history:
+
+<div align="center">
+
+<img src="docs/assets/demo-editing-tools.gif" alt="Switching fonts live, adjusting per-field font size with A+ and Auto, adding an interactive checkbox crossmark and freeform text, dragging to reposition, and using Undo/Redo" width="900" />
+
+*Switching curated fonts live, tuning font size (`A+` / `Auto`), placing an interactive `+ Check` crossmark and `+ Text` note, dragging to reposition, and stepping through `Undo` / `Redo`.*
+
+</div>
+
+---
+
+## Try It in 30 Seconds
+
+Pajvo includes a visual-only sample registration form ([`examples/sample_form.pdf`](examples/sample_form.pdf)) with closed character boxes, open-top combs, and both vector and text-period dotted lines — the exact form shown in the demos above.
+
+### Run directly with Nix Flakes
+
+```bash
+# Run straight from GitHub
+nix run github:adamglowacki/pajvo
+
+# Or clone and open the included sample form
+git clone https://github.com/adamglowacki/pajvo.git
+cd pajvo
+nix run -- examples/sample_form.pdf
+```
+
+### Build with classic Nix
 
 ```bash
 nix-build
-```
-
-Run Pajvo (optionally passing a PDF file to open immediately):
-
-```bash
-./result/bin/pajvo
-./result/bin/pajvo path/to/form.pdf
-```
-
-### Try the Included Sample Form
-
-Pajvo includes a visual-only sample PDF form (`examples/sample_form.pdf`) containing character boxes, open-top combs, and dotted lines:
-
-```bash
 ./result/bin/pajvo examples/sample_form.pdf
 ```
 
-### Using Nix Flakes
-
-```bash
-nix build
-nix run -- examples/sample_form.pdf
-```
+You can also launch Pajvo without arguments (`./result/bin/pajvo`) and open any PDF from the header bar (`Ctrl+O`).
 
 ### Development Shell & Tests
 
@@ -54,67 +102,54 @@ nix-shell --run 'cargo test'
 
 ---
 
-## Quick Start Guide
+## User Guide
 
-### 1. Open a PDF Form
+### 1. Open & Inspect a Form
 
-* Click **Open** in the top-left header bar, press **`Ctrl+O`**, or launch Pajvo with a PDF path on the command line.
-* Pajvo automatically scans each page and highlights detected fields:
-  * **Blue boxes:** Character rectangle rows (comb fields).
-  * **Green bars/underlines:** Dotted, dashed, or solid text lines.
-* The window subtitle displays the opened filename and the total number of detected fields.
+* Click **Open** in the header bar, press **`Ctrl+O`**, or pass a PDF path on the command line.
+* Pajvo automatically analyzes every page and highlights detected fields:
+  * **Blue boxes:** Character rectangle rows (comb fields) and open-top combs.
+  * **Green bars:** Dotted, dashed, text-period (`......`), or solid text lines.
+  * **Interactive boxes:** Detected checkboxes toggle a crisp `×` crossmark on click.
+* The header subtitle displays the current filename and total detected field count.
 
-### 2. Fill Character Boxes (Comb Fields)
+### 2. Fill Fields Naturally
 
-1. Click any rectangle in a detected row (or press **`Tab`** to move to the next field).
-2. Start typing—each character is placed centered inside the active box and the cursor automatically advances to the next box.
-3. **Fixing mistakes:**
-   * Click any specific box to overwrite it directly.
-   * Press **`Backspace`** to clear the previous box and step backward.
-   * Press **`Delete`** to clear the current box without shifting later characters.
-4. **Pasting text:** Press **`Ctrl+V`** to paste a string (such as an ID number, postal code, or name) across consecutive boxes starting at the active cell.
+* **Character boxes (comb fields):** Click any box (or press **`Tab`**) and type — each character centers itself inside its cell and advances automatically. Paste multi-character strings (names, IDs, postal codes) with **`Ctrl+V`** to distribute them across consecutive boxes.
+* **Text lines:** Click any green line and type normally; text sits cleanly above the baseline so descenders stay legible, and gently scales down if an entry exceeds the line width.
+* **Checkboxes:** Click a checkbox (or press **`Space`** when selected) to toggle its crossmark on or off.
 
-### 3. Fill Dotted Lines and Text Lines
+### 3. Customize Fonts & Per-Field Sizing
 
-1. Click on a detected line (highlighted in green) and type normally.
-2. Text is aligned cleanly above the dotted/solid baseline so descenders remain legible.
-3. If your entry is longer than the line, Pajvo gently scales the text so it stays within the line's horizontal bounds.
-
-### 4. Choose a Font
-
-Use the **font dropdown** in the top-right header bar to pick from 5 curated fonts:
+Pick from 5 bundled fonts in the header bar dropdown:
 
 1. **Liberation Mono (Monospace)** *(default)*
 2. **Liberation Sans**
 3. **Liberation Serif**
-4. **DejaVu Sans Condensed** *(helpful for narrow character boxes)*
+4. **DejaVu Sans Condensed** *(great for narrow character boxes)*
 5. **DejaVu Sans Mono (Monospace)**
 
-Selecting a font immediately updates the currently active field and becomes the default font for any new fields you add.
+Use **`A−`**, **`Auto`**, and **`A+`** (or **`Ctrl+[`** / **`Ctrl+]`**) to override the font size for the active field, or click the center size button to reset back to automatic sizing.
 
-### 5. Add or Remove Fields Manually
+### 4. Manual Field Tools & Direct Manipulation
 
-If a form has unusual styling that automatic detection does not pick up, use the toolbar right below the header bar:
+When a form has unusual geometry or you want to annotate the margins, use the secondary toolbar:
 
 | Tool | How to Use |
 | :--- | :--- |
-| **Fill** | Default mode: click any field and type. |
-| **+ Comb** | Click and drag a rectangle over a row of character boxes, release the mouse, and confirm the number of boxes in the dialog. |
-| **+ Line** | Click and drag horizontally along any dotted or solid line to create a text line field. |
-| **+ Text** | Click anywhere on the page to place a freeform text entry. |
-| **Remove Field** | Deletes the currently selected field (works for both auto-detected and manually added fields). |
+| **Fill** | Default mode: click any field to type or toggle checkboxes; drag fields to move or drag their 8 handles to resize. |
+| **+ Comb** | Drag a rectangle across a row of character boxes and confirm the cell count in the dialog. |
+| **+ Line** | Drag horizontally along any dotted or solid line to create a text line field. |
+| **+ Text** | Click or drag anywhere on the page to place freeform text. |
+| **+ Check** | Click or drag over a box to place an interactive crossmark checkbox. |
+| **↶ Undo / ↷ Redo** | Step backward or forward through typing, styling, geometry, and field changes. |
+| **Delete Field** | Removes the selected field (you can also click the inline red **`×`** badge, right-click the field, or press **`Ctrl+Delete`**). |
 
-### 6. Preview Without Overlays & Navigate Pages
+### 5. Preview & Export
 
-* Click **Fields** in the header bar to toggle field highlights on or off so you can preview how the finished page will look when printed.
-* Use **◀** and **▶** in the header bar to move between pages of multi-page PDFs.
-* Use **−** and **+** (or **`Ctrl+-`**, **`Ctrl++`**, **`Ctrl+0`**) to adjust zoom.
-
-### 7. Export Your Filled PDF
-
-1. Click **Export PDF** in the header bar (or press **`Ctrl+S`**).
-2. Pick a destination file (defaults to `<original-name>-filled.pdf`) and click **Save**.
-3. Your original PDF file is never overwritten unless you explicitly choose to replace it. The exported PDF embeds the exact fonts used on screen so it looks identical in any PDF viewer or printer.
+* Toggle **Fields** in the header bar to hide all highlights and inspect the clean, print-ready page.
+* Navigate multi-page documents with **◀** / **▶**, and zoom with **−** / **+** (`Ctrl+-`, `Ctrl++`, `Ctrl+0`).
+* Click **Export PDF** (`Ctrl+S`) to save `<original-name>-filled.pdf`. Your original PDF is never overwritten unless you explicitly choose to replace it, and fonts are embedded cleanly so the output renders identically in any viewer or printer.
 
 ---
 
@@ -124,27 +159,34 @@ If a form has unusual styling that automatic detection does not pick up, use the
 | :--- | :--- |
 | `Ctrl+O` | Open a PDF file |
 | `Ctrl+S` | Export filled PDF |
+| `Ctrl+Z` | Undo last edit or geometry change |
+| `Ctrl+Shift+Z` / `Ctrl+Y` | Redo |
 | `Tab` / `Shift+Tab` | Move to next / previous field (in reading order) |
 | `Enter` | Move to the next field |
 | `Left` / `Right` | Move one box or character left / right |
 | `Home` / `End` | Jump to the start / end of the current field |
 | `Backspace` | Delete previous character or clear previous box |
 | `Delete` | Delete character at cursor or clear current box |
-| `Ctrl+V` | Paste clipboard text into the active field (distributes across boxes) |
-| `Ctrl++` / `Ctrl+-` | Zoom in / zoom out |
-| `Ctrl+0` | Reset zoom to 100% |
-| `Esc` | Cancel current creation tool or deselect active field |
+| `Ctrl+V` | Paste clipboard text (distributes across comb boxes) |
+| `Ctrl+[` / `Ctrl+]` | Decrease / increase font size of active field |
+| `Alt+Arrows` | Nudge active field by 1 pt (`Shift+Alt+Arrows` for 5 pt) |
+| `Ctrl+Delete` / `Shift+Delete` | Delete the currently selected field |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / zoom out / reset zoom to 100% |
+| `Esc` | Cancel active tool or drag, or deselect current field |
 
 ---
 
-## Tips for Best Results
+<details>
+<summary><strong>Tips for Best Results</strong></summary>
 
-* **Narrow character boxes:** Switch the field's font to **DejaVu Sans Condensed** or **Liberation Mono (Monospace)** for maximum readability in tight boxes.
-* **Scanned forms:** Pajvo automatically falls back to raster analysis when a page has no vector lines. If a low-contrast scan misses a field, switch to **+ Comb** or **+ Line** to draw it in seconds.
-* **Checking alignment before printing:** Toggle **Fields** off in the header bar to inspect the clean page before clicking **Export PDF**.
+* **Narrow character boxes:** Switch the field's font to **DejaVu Sans Condensed** or **Liberation Mono (Monospace)** for maximum clarity in tight grids.
+* **Scanned forms:** Pajvo automatically falls back to raster image analysis when a page has no vector lines. If a faint or low-contrast scan misses a field, draw it in seconds with **+ Comb**, **+ Line**, or **+ Check**.
+* **Pixel-perfect alignment:** Use `Alt+Arrow` keys to nudge any field by 1 pt, and toggle **Fields** off to double-check visual alignment before exporting.
+
+</details>
 
 ---
 
 ## License
 
-Pajvo is licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for the full license text.
+Pajvo is licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for details.
