@@ -4,6 +4,23 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::fonts::get_font;
 use crate::model::{FieldKind, FormField, Rect};
 
+pub const MIN_FONT_SIZE: f64 = 4.0;
+pub const MAX_FONT_SIZE: f64 = 36.0;
+
+/// Return the base font size in PDF points for a field (either the user's explicit size
+/// or the automatic default computed from field geometry).
+pub fn field_base_font_size(field: &FormField) -> f64 {
+    if let Some(sz) = field.font_size {
+        return sz.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+    }
+    match &field.kind {
+        FieldKind::Comb { boxes } => comb_base_font_size(boxes),
+        FieldKind::Line { max_height, .. } => (max_height * 0.72).clamp(8.0, 14.0),
+        FieldKind::FreeText { font_size, .. } => font_size.clamp(6.0, 28.0),
+        FieldKind::Checkbox { .. } => 11.0,
+    }
+}
+
 /// Computed placement for a single rendered glyph inside a comb rectangle.
 #[derive(Debug, Clone, Copy)]
 pub struct GlyphPlacement {
@@ -150,14 +167,14 @@ pub fn compute_glyph_placement(
     }
 }
 
-/// Render a filled `FormField`'s text onto `cr` (in PDF point coordinates).
+/// Render a filled `FormField`'s text or checkbox crossmark onto `cr` (in PDF point coordinates).
 /// Used identically for both the GTK preview canvas and non-destructive PDF export.
 pub fn render_field_text(
     cr: &cairo::Context,
     field: &FormField,
     color: (f64, f64, f64),
 ) -> Vec<GlyphPlacement> {
-    if field.text.is_empty() {
+    if !field.has_content() {
         return Vec::new();
     }
 
@@ -166,7 +183,7 @@ pub fn render_field_text(
 
     match &field.kind {
         FieldKind::Comb { boxes } => {
-            let base_size = comb_base_font_size(boxes);
+            let base_size = field_base_font_size(field);
             let ref_layout = make_layout(cr, font.pango_family, base_size, "H");
             let (ref_ink, _) = measure_ink_and_baseline(&ref_layout);
             let ref_cap_height = if ref_ink.height > 0.5 {
@@ -199,21 +216,23 @@ pub fn render_field_text(
             x_start,
             x_end,
             baseline_y,
-            max_height,
+            ..
         } => {
             let avail_w = (x_end - x_start - 4.0).max(10.0);
-            let mut size_pt = (max_height * 0.72).clamp(8.0, 14.0);
+            let mut size_pt = field_base_font_size(field);
             let mut layout = make_layout(cr, font.pango_family, size_pt, &field.text);
-            let (_, logical) = layout.extents();
-            let text_w = logical.width() as f64 / pango::SCALE as f64;
-            if text_w > avail_w && text_w > 0.0 {
-                size_pt = (size_pt * (avail_w / text_w) * 0.98).max(5.5);
-                layout = make_layout(cr, font.pango_family, size_pt, &field.text);
+            if field.font_size.is_none() {
+                let (_, logical) = layout.extents();
+                let text_w = logical.width() as f64 / pango::SCALE as f64;
+                if text_w > avail_w && text_w > 0.0 {
+                    size_pt = (size_pt * (avail_w / text_w) * 0.98).max(4.5);
+                    layout = make_layout(cr, font.pango_family, size_pt, &field.text);
+                }
             }
             let baseline = layout.baseline() as f64 / pango::SCALE as f64;
-            // Sit slightly above dotted/solid line so descenders stay legible.
+            // Sit cleanly above dotted/solid line so text does not overlap the dots.
             let draw_x = x_start + 2.0;
-            let draw_y = baseline_y - 1.5 - baseline;
+            let draw_y = baseline_y - 2.0 - baseline;
             cr.move_to(draw_x, draw_y);
             pangocairo::functions::show_layout(cr, &layout);
             Vec::new()
@@ -222,19 +241,45 @@ pub fn render_field_text(
             x,
             baseline_y,
             max_width,
-            font_size,
+            ..
         } => {
-            let mut size_pt = font_size.clamp(6.0, 28.0);
+            let mut size_pt = field_base_font_size(field);
             let mut layout = make_layout(cr, font.pango_family, size_pt, &field.text);
-            let (_, logical) = layout.extents();
-            let text_w = logical.width() as f64 / pango::SCALE as f64;
-            if *max_width > 20.0 && text_w > *max_width {
-                size_pt = (size_pt * (*max_width / text_w) * 0.98).max(5.5);
-                layout = make_layout(cr, font.pango_family, size_pt, &field.text);
+            if field.font_size.is_none() {
+                let (_, logical) = layout.extents();
+                let text_w = logical.width() as f64 / pango::SCALE as f64;
+                if *max_width > 20.0 && text_w > *max_width {
+                    size_pt = (size_pt * (*max_width / text_w) * 0.98).max(4.5);
+                    layout = make_layout(cr, font.pango_family, size_pt, &field.text);
+                }
             }
             let baseline = layout.baseline() as f64 / pango::SCALE as f64;
             cr.move_to(*x, baseline_y - baseline);
             pangocairo::functions::show_layout(cr, &layout);
+            Vec::new()
+        }
+        FieldKind::Checkbox { rect, checked } => {
+            if *checked {
+                let min_dim = rect.width.min(rect.height);
+                let pad_x = (rect.width * 0.20).clamp(1.8, 5.0);
+                let pad_y = (rect.height * 0.20).clamp(1.8, 5.0);
+                let x0 = (rect.x + pad_x).min(rect.center_x());
+                let x1 = (rect.right() - pad_x).max(rect.center_x());
+                let y0 = (rect.y + pad_y).min(rect.center_y());
+                let y1 = (rect.bottom() - pad_y).max(rect.center_y());
+                let stroke_w = (min_dim * 0.12).clamp(1.1, 2.8);
+
+                let _ = cr.save();
+                cr.set_source_rgb(color.0, color.1, color.2);
+                cr.set_line_width(stroke_w);
+                cr.set_line_cap(cairo::LineCap::Round);
+                cr.move_to(x0, y0);
+                cr.line_to(x1, y1);
+                cr.move_to(x1, y0);
+                cr.line_to(x0, y1);
+                let _ = cr.stroke();
+                let _ = cr.restore();
+            }
             Vec::new()
         }
     }
@@ -248,16 +293,17 @@ pub fn line_cursor_x(cr: &cairo::Context, field: &FormField, grapheme_cursor: us
         FieldKind::Line {
             x_start,
             x_end,
-            max_height,
             ..
         } => {
             let avail_w = (x_end - x_start - 4.0).max(10.0);
-            let mut size_pt = (max_height * 0.72).clamp(8.0, 14.0);
-            let full_layout = make_layout(cr, font.pango_family, size_pt, &field.text);
-            let (_, full_logical) = full_layout.extents();
-            let full_w = full_logical.width() as f64 / pango::SCALE as f64;
-            if full_w > avail_w && full_w > 0.0 {
-                size_pt = (size_pt * (avail_w / full_w) * 0.98).max(5.5);
+            let mut size_pt = field_base_font_size(field);
+            if field.font_size.is_none() {
+                let full_layout = make_layout(cr, font.pango_family, size_pt, &field.text);
+                let (_, full_logical) = full_layout.extents();
+                let full_w = full_logical.width() as f64 / pango::SCALE as f64;
+                if full_w > avail_w && full_w > 0.0 {
+                    size_pt = (size_pt * (avail_w / full_w) * 0.98).max(4.5);
+                }
             }
             let prefix_layout = make_layout(cr, font.pango_family, size_pt, &prefix);
             let (_, pref_logical) = prefix_layout.extents();
@@ -266,20 +312,21 @@ pub fn line_cursor_x(cr: &cairo::Context, field: &FormField, grapheme_cursor: us
         FieldKind::FreeText {
             x,
             max_width,
-            font_size,
             ..
         } => {
-            let mut size_pt = font_size.clamp(6.0, 28.0);
-            let full_layout = make_layout(cr, font.pango_family, size_pt, &field.text);
-            let (_, full_logical) = full_layout.extents();
-            let full_w = full_logical.width() as f64 / pango::SCALE as f64;
-            if *max_width > 20.0 && full_w > *max_width {
-                size_pt = (size_pt * (*max_width / full_w) * 0.98).max(5.5);
+            let mut size_pt = field_base_font_size(field);
+            if field.font_size.is_none() {
+                let full_layout = make_layout(cr, font.pango_family, size_pt, &field.text);
+                let (_, full_logical) = full_layout.extents();
+                let full_w = full_logical.width() as f64 / pango::SCALE as f64;
+                if *max_width > 20.0 && full_w > *max_width {
+                    size_pt = (size_pt * (*max_width / full_w) * 0.98).max(4.5);
+                }
             }
             let prefix_layout = make_layout(cr, font.pango_family, size_pt, &prefix);
             let (_, pref_logical) = prefix_layout.extents();
             x + pref_logical.width() as f64 / pango::SCALE as f64
         }
-        FieldKind::Comb { .. } => 0.0,
+        FieldKind::Comb { .. } | FieldKind::Checkbox { .. } => 0.0,
     }
 }

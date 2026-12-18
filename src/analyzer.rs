@@ -5,6 +5,7 @@ use anyhow::Result;
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
+use crate::exporter::load_lopdf_document;
 use crate::model::{sort_fields_reading_order, FieldKind, FormField, PageData, Rect};
 use crate::poppler_ffi::{PopplerDocument, PopplerPage};
 
@@ -41,7 +42,7 @@ pub struct PagePrimitives {
 
 /// Analyze all pages of a PDF file, detecting visual comb (character box) fields and dotted/text lines.
 pub fn analyze_pdf(path: &Path, poppler_doc: &PopplerDocument) -> Result<Vec<PageData>> {
-    let lopdf_doc = Document::load(path).ok();
+    let lopdf_doc = load_lopdf_document(path).ok();
     let lopdf_pages: Vec<ObjectId> = lopdf_doc
         .as_ref()
         .map(|d| d.get_pages().into_values().collect())
@@ -89,39 +90,62 @@ fn is_dot_or_rule_char(ch: char) -> bool {
     matches!(ch, '.' | '·' | '•' | '…' | '_' | '․' | '‥')
 }
 
+fn is_checkbox_char(ch: char) -> bool {
+    matches!(ch, '☐' | '□' | '▢' | '◻' | '⬜')
+}
+
+/// Estimate the actual ink baseline y-coordinate of a dot/rule character from Poppler's
+/// font line-box rectangle (whose `bottom()` includes descender space below the dots).
+fn dot_char_baseline_y(ch: char, rect: Rect) -> f64 {
+    let frac = match ch {
+        '_' => 0.88,
+        '·' | '•' => 0.56,
+        _ => 0.74, // '.', '…', '․', '‥'
+    };
+    rect.y + rect.height * frac
+}
+
 fn extract_text_primitives(page: &PopplerPage, out: &mut PagePrimitives) {
     let layout = page.text_layout();
-    let mut dot_boxes: Vec<Rect> = Vec::new();
+    let mut dot_boxes: Vec<(Rect, f64)> = Vec::new();
 
     for (ch, rect) in layout {
         if ch.is_whitespace() || rect.width <= 0.0 || rect.height <= 0.0 {
             continue;
         }
         if is_dot_or_rule_char(ch) {
-            dot_boxes.push(rect);
+            dot_boxes.push((rect, dot_char_baseline_y(ch, rect)));
+        } else if is_checkbox_char(ch) {
+            let side = rect.width.min(rect.height * 0.85);
+            if (7.0..=30.0).contains(&side) {
+                let cy = rect.y + rect.height * 0.52;
+                out.rects.push(Rect::new(
+                    rect.center_x() - side * 0.5,
+                    cy - side * 0.5,
+                    side,
+                    side,
+                ));
+            }
         } else {
             out.normal_text_rects.push(rect);
         }
     }
 
-    // Group dot/underscore characters into horizontal runs using a strict total order on (x, bottom).
-    dot_boxes.sort_by(|a, b| {
-        a.x.total_cmp(&b.x)
-            .then_with(|| a.bottom().total_cmp(&b.bottom()))
-    });
+    // Group dot/underscore characters into horizontal runs using a strict total order on (x, dot_y).
+    dot_boxes.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then_with(|| a.1.total_cmp(&b.1)));
 
     struct DotBoxRun {
         x0: f64,
         last_right: f64,
-        last_bottom: f64,
-        sum_bottom: f64,
+        last_y: f64,
+        sum_y: f64,
         count: usize,
     }
 
     let emit_run = |run: &DotBoxRun, out: &mut PagePrimitives| {
         if run.count >= 4 && run.last_right - run.x0 >= 28.0 {
             out.text_dot_lines.push(HSeg {
-                y: run.sum_bottom / run.count as f64,
+                y: run.sum_y / run.count as f64,
                 x0: run.x0,
                 x1: run.last_right,
                 dashed: true,
@@ -130,8 +154,7 @@ fn extract_text_primitives(page: &PopplerPage, out: &mut PagePrimitives) {
     };
 
     let mut active: Vec<DotBoxRun> = Vec::new();
-    for b in dot_boxes {
-        let bottom = b.bottom();
+    for (b, dot_y) in dot_boxes {
         let mut idx = 0;
         while idx < active.len() {
             if b.x - active[idx].last_right > 12.0 {
@@ -146,7 +169,7 @@ fn extract_text_primitives(page: &PopplerPage, out: &mut PagePrimitives) {
             .iter()
             .enumerate()
             .filter_map(|(i, run)| {
-                let dy = (bottom - run.last_bottom).abs();
+                let dy = (dot_y - run.last_y).abs();
                 let gap = b.x - run.last_right;
                 if dy <= 3.0 && (-2.0..=12.0).contains(&gap) {
                     Some((i, dy))
@@ -159,15 +182,15 @@ fn extract_text_primitives(page: &PopplerPage, out: &mut PagePrimitives) {
         if let Some((i, _)) = best {
             let run = &mut active[i];
             run.last_right = run.last_right.max(b.right());
-            run.last_bottom = bottom;
-            run.sum_bottom += bottom;
+            run.last_y = dot_y;
+            run.sum_y += dot_y;
             run.count += 1;
         } else {
             active.push(DotBoxRun {
                 x0: b.x,
                 last_right: b.right(),
-                last_bottom: bottom,
-                sum_bottom: bottom,
+                last_y: dot_y,
+                sum_y: dot_y,
                 count: 1,
             });
         }
@@ -439,7 +462,8 @@ fn process_stream_bytes(
                 subpath_start = None;
             }
             "f" | "F" | "f*" => {
-                emit_painted_path(&path_items, false, state.dashed, out);
+                // PDF dash pattern (`d`) only applies to strokes, never fills.
+                emit_painted_path(&path_items, false, false, out);
                 path_items.clear();
                 cur_pt = None;
                 subpath_start = None;
@@ -604,10 +628,10 @@ pub fn detect_fields_from_primitives(page_index: usize, prims: &PagePrimitives) 
     let h_merged = merge_h_segs(&prims.h_segs);
     let v_merged = merge_v_segs(&prims.v_segs);
 
-    // 1. Collect candidate character boxes from explicit rects + intersecting H/V grid segments.
+    // 1. Collect candidate character boxes & checkboxes from explicit rects + intersecting H/V grid segments.
     let mut candidate_boxes: Vec<Rect> = Vec::new();
     for r in &prims.rects {
-        if is_char_box_size(*r) {
+        if is_char_box_size(*r) || is_checkbox_size(*r) {
             candidate_boxes.push(*r);
         }
     }
@@ -617,14 +641,50 @@ pub fn detect_fields_from_primitives(page_index: usize, prims: &PagePrimitives) 
     let mut boxes = dedup_rects(candidate_boxes, 2.5);
     boxes.retain(|b| !rect_has_printed_text(*b, &prims.normal_text_rects));
 
-    // 2. Group adjacent boxes on the same row into `CombField`s.
-    let mut comb_fields = group_boxes_into_combs(page_index, &boxes);
+    // 2. Group adjacent boxes on the same row into `CombField`s, keeping standalone square boxes as checkboxes.
+    let (mut comb_fields, singleton_boxes) = group_boxes_into_combs(page_index, &boxes);
 
-    // 3. Detect open-top comb fields (`|_|_|_|`) not already covered by closed boxes.
-    let open_combs = detect_open_top_combs(page_index, &h_merged, &v_merged, &comb_fields);
+    // 3. Detect open-top comb fields (`|_|_|_|` and single-cell `|_|`) not already covered by closed boxes.
+    let open_combs = detect_open_top_combs(
+        page_index,
+        &h_merged,
+        &v_merged,
+        &comb_fields,
+        &singleton_boxes,
+        &prims.normal_text_rects,
+    );
     comb_fields.extend(open_combs);
 
     let comb_bounds: Vec<Rect> = comb_fields.iter().map(|f| f.bounding_rect()).collect();
+
+    // Standalone empty square boxes not covered by any comb become interactive checkboxes.
+    let mut checkbox_fields: Vec<FormField> = Vec::new();
+    for rect in singleton_boxes {
+        if !is_checkbox_size(rect) {
+            continue;
+        }
+        if comb_bounds
+            .iter()
+            .any(|cb| cb.expanded(2.0, 2.0).intersects(&rect))
+        {
+            continue;
+        }
+        checkbox_fields.push(FormField {
+            id: 0,
+            page_index,
+            kind: FieldKind::Checkbox {
+                rect,
+                checked: false,
+            },
+            text: String::new(),
+            font_index: 0,
+            font_size: None,
+            auto_detected: true,
+        });
+    }
+
+    let mut box_bounds = comb_bounds;
+    box_bounds.extend(checkbox_fields.iter().map(|f| f.bounding_rect()));
 
     // 4. Collect dotted / dashed / text-dot / standalone baseline `LineField` candidates.
     let mut raw_lines: Vec<HSeg> = Vec::new();
@@ -650,17 +710,25 @@ pub fn detect_fields_from_primitives(page_index: usize, prims: &PagePrimitives) 
 
     let merged_lines = merge_h_segs(&raw_lines);
     let mut line_fields: Vec<FormField> = Vec::new();
-    for seg in merged_lines {
+    for seg in &merged_lines {
         if seg.x1 - seg.x0 < 28.0 {
             continue;
         }
-        // Ignore lines overlapping an already-detected comb field.
+        // Ignore lines overlapping an already-detected comb or checkbox field.
         let probe = Rect::new(seg.x0, seg.y - 4.0, seg.x1 - seg.x0, 8.0);
-        if comb_bounds.iter().any(|cb| cb.expanded(2.0, 2.0).intersects(&probe)) {
+        if box_bounds
+            .iter()
+            .any(|cb| cb.expanded(2.0, 2.0).intersects(&probe))
+        {
             continue;
         }
         // Reject underlines sitting directly under printed text (headings/labels).
-        let text_above_band = Rect::new(seg.x0 + 4.0, seg.y - 12.0, (seg.x1 - seg.x0 - 8.0).max(4.0), 10.0);
+        let text_above_band = Rect::new(
+            seg.x0 + 4.0,
+            seg.y - 12.0,
+            (seg.x1 - seg.x0 - 8.0).max(4.0),
+            10.0,
+        );
         let covered_w: f64 = prims
             .normal_text_rects
             .iter()
@@ -671,14 +739,21 @@ pub fn detect_fields_from_primitives(page_index: usize, prims: &PagePrimitives) 
             continue;
         }
 
-        // Estimate available writing height above the line.
-        let nearest_above = prims
+        // Estimate available writing height above the line (respecting both printed text and stacked lines).
+        let nearest_text_above = prims
             .normal_text_rects
             .iter()
             .filter(|t| t.right() > seg.x0 && t.x < seg.x1 && t.bottom() <= seg.y - 2.0)
             .map(|t| seg.y - t.bottom())
             .fold(18.0_f64, f64::min);
-        let max_height = nearest_above.clamp(12.0, 22.0);
+        let nearest_line_above = merged_lines
+            .iter()
+            .filter(|o| {
+                o.x1 > seg.x0 && o.x0 < seg.x1 && o.y < seg.y - 3.0 && (o.x1 - o.x0) >= 28.0
+            })
+            .map(|o| seg.y - o.y - 1.5)
+            .fold(18.0_f64, f64::min);
+        let max_height = nearest_text_above.min(nearest_line_above).clamp(9.5, 22.0);
 
         line_fields.push(FormField {
             id: 0,
@@ -691,11 +766,13 @@ pub fn detect_fields_from_primitives(page_index: usize, prims: &PagePrimitives) 
             },
             text: String::new(),
             font_index: 0,
+            font_size: None,
             auto_detected: true,
         });
     }
 
     let mut all_fields = comb_fields;
+    all_fields.extend(checkbox_fields);
     all_fields.extend(line_fields);
     sort_fields_reading_order(&mut all_fields);
     all_fields
@@ -707,6 +784,14 @@ fn is_char_box_size(r: Rect) -> bool {
     }
     let ratio = r.width / r.height;
     (0.35..=2.1).contains(&ratio)
+}
+
+fn is_checkbox_size(r: Rect) -> bool {
+    if !(7.0..=30.0).contains(&r.width) || !(7.0..=30.0).contains(&r.height) {
+        return false;
+    }
+    let ratio = r.width / r.height;
+    (0.65..=1.55).contains(&ratio)
 }
 
 fn rect_has_printed_text(rect: Rect, text_rects: &[Rect]) -> bool {
@@ -892,7 +977,7 @@ fn extract_grid_boxes(h_segs: &[HSeg], v_segs: &[VSeg], out: &mut Vec<Rect>) {
                 continue;
             }
             let h = bot.y - top.y;
-            if h < 9.0 {
+            if h < 7.0 {
                 continue;
             }
             if h > 42.0 {
@@ -900,7 +985,7 @@ fn extract_grid_boxes(h_segs: &[HSeg], v_segs: &[VSeg], out: &mut Vec<Rect>) {
             }
             let ox0 = top.x0.max(bot.x0);
             let ox1 = top.x1.min(bot.x1);
-            if ox1 - ox0 < 14.0 {
+            if ox1 - ox0 < 7.0 {
                 continue;
             }
             // Collect vertical dividers spanning top..bot within [ox0, ox1].
@@ -920,7 +1005,7 @@ fn extract_grid_boxes(h_segs: &[HSeg], v_segs: &[VSeg], out: &mut Vec<Rect>) {
             for pair in xs.windows(2) {
                 let w = pair[1] - pair[0];
                 let r = Rect::new(pair[0], top.y, w, h);
-                if is_char_box_size(r) {
+                if is_char_box_size(r) || is_checkbox_size(r) {
                     out.push(r);
                 }
             }
@@ -944,12 +1029,13 @@ fn dedup_rects(rects: Vec<Rect>, tol: f64) -> Vec<Rect> {
     unique
 }
 
-fn group_boxes_into_combs(page_index: usize, boxes: &[Rect]) -> Vec<FormField> {
+fn group_boxes_into_combs(page_index: usize, boxes: &[Rect]) -> (Vec<FormField>, Vec<Rect>) {
     let mut sorted = boxes.to_vec();
     sorted.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
 
     let mut used = vec![false; sorted.len()];
     let mut fields = Vec::new();
+    let mut singletons = Vec::new();
 
     for i in 0..sorted.len() {
         if used[i] {
@@ -974,10 +1060,11 @@ fn group_boxes_into_combs(page_index: usize, boxes: &[Rect]) -> Vec<FormField> {
                 }
                 let gap = cand.x - last.right();
                 let max_gap = (last.width * 0.65).max(8.0);
-                if gap >= -2.5 && gap <= max_gap {
-                    if best_next.is_none() || gap < best_next.unwrap().1 {
-                        best_next = Some((j, gap));
-                    }
+                if gap >= -2.5
+                    && gap <= max_gap
+                    && (best_next.is_none() || gap < best_next.unwrap().1)
+                {
+                    best_next = Some((j, gap));
                 }
             }
             if let Some((idx, _)) = best_next {
@@ -995,12 +1082,15 @@ fn group_boxes_into_combs(page_index: usize, boxes: &[Rect]) -> Vec<FormField> {
                 kind: FieldKind::Comb { boxes: group },
                 text: String::new(),
                 font_index: 0,
+                font_size: None,
                 auto_detected: true,
             });
+        } else {
+            singletons.push(group[0]);
         }
     }
 
-    fields
+    (fields, singletons)
 }
 
 fn detect_open_top_combs(
@@ -1008,12 +1098,15 @@ fn detect_open_top_combs(
     h_segs: &[HSeg],
     v_segs: &[VSeg],
     existing_combs: &[FormField],
+    singleton_boxes: &[Rect],
+    normal_text_rects: &[Rect],
 ) -> Vec<FormField> {
-    let existing_bounds: Vec<Rect> = existing_combs.iter().map(|f| f.bounding_rect()).collect();
+    let mut existing_bounds: Vec<Rect> = existing_combs.iter().map(|f| f.bounding_rect()).collect();
+    existing_bounds.extend(singleton_boxes.iter().copied());
     let mut fields = Vec::new();
 
     for h in h_segs {
-        if h.dashed || (h.x1 - h.x0) < 24.0 {
+        if h.dashed || (h.x1 - h.x0) < 7.0 {
             continue;
         }
         let mut ticks: Vec<&VSeg> = v_segs
@@ -1029,7 +1122,7 @@ fn detect_open_top_combs(
         ticks.sort_by(|a, b| a.x.total_cmp(&b.x));
         ticks.dedup_by(|a, b| (a.x - b.x).abs() <= 2.0);
 
-        if ticks.len() < 3 {
+        if ticks.len() < 2 {
             continue;
         }
 
@@ -1045,7 +1138,33 @@ fn detect_open_top_combs(
             }
         }
 
-        if boxes.len() >= 2 {
+        let valid = if boxes.len() >= 2 {
+            (h.x1 - h.x0) >= 24.0
+        } else if boxes.len() == 1 && ticks.len() == 2 {
+            // Single-cell open-top character box (`|_|`), e.g. single-letter Sex/Gender fields.
+            let cell = boxes[0];
+            let h0 = ticks[0].y1 - ticks[0].y0;
+            let h1 = ticks[1].y1 - ticks[1].y0;
+            let ends_match =
+                (ticks[0].x - h.x0).abs() <= 2.5 && (ticks[1].x - h.x1).abs() <= 2.5;
+            let ticks_match = (h0 - h1).abs() <= 2.5 && h0 >= 6.0 && h1 >= 6.0;
+            let top_y = ticks[0].y0.min(ticks[1].y0);
+            let has_top_bar = h_segs.iter().any(|other| {
+                !other.dashed
+                    && (other.y - top_y).abs() <= 2.5
+                    && other.x0 <= ticks[0].x + 2.5
+                    && other.x1 >= ticks[1].x - 2.5
+            });
+            ends_match
+                && ticks_match
+                && !has_top_bar
+                && is_char_box_size(cell)
+                && !rect_has_printed_text(cell, normal_text_rects)
+        } else {
+            false
+        };
+
+        if valid {
             let comb_rect = boxes
                 .iter()
                 .copied()
@@ -1053,20 +1172,35 @@ fn detect_open_top_combs(
                 .unwrap();
             let already_covered = existing_bounds
                 .iter()
-                .any(|eb| eb.expanded(2.0, 2.0).intersects(&comb_rect));
+                .any(|eb| rects_substantially_overlap(*eb, comb_rect));
             if !already_covered {
+                existing_bounds.push(comb_rect);
                 fields.push(FormField {
                     id: 0,
                     page_index,
                     kind: FieldKind::Comb { boxes },
                     text: String::new(),
                     font_index: 0,
+                    font_size: None,
                     auto_detected: true,
                 });
             }
         }
     }
     fields
+}
+
+fn rects_substantially_overlap(a: Rect, b: Rect) -> bool {
+    let ix0 = a.x.max(b.x);
+    let iy0 = a.y.max(b.y);
+    let ix1 = a.right().min(b.right());
+    let iy1 = a.bottom().min(b.bottom());
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return false;
+    }
+    let inter = (ix1 - ix0) * (iy1 - iy0);
+    let min_area = (a.width * a.height).min(b.width * b.height).max(1e-6);
+    inter / min_area >= 0.25
 }
 
 fn group_dots_into_lines(dots: &[Dot]) -> Vec<HSeg> {

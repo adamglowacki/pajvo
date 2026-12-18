@@ -93,6 +93,20 @@ pub enum FieldKind {
         max_width: f64,
         font_size: f64,
     },
+    /// A checkbox rectangle that can be toggled with a crossmark (X).
+    Checkbox { rect: Rect, checked: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHandle {
+    NorthWest,
+    North,
+    NorthEast,
+    East,
+    SouthEast,
+    South,
+    SouthWest,
+    West,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +116,8 @@ pub struct FormField {
     pub kind: FieldKind,
     pub text: String,
     pub font_index: usize,
+    /// Optional explicit font size in PDF points (`None` = automatic sizing).
+    pub font_size: Option<f64>,
     pub auto_detected: bool,
 }
 
@@ -127,7 +143,218 @@ impl FormField {
                 baseline_y,
                 max_width,
                 font_size,
-            } => Rect::new(*x, baseline_y - font_size * 1.15, *max_width, font_size * 1.45),
+            } => {
+                let sz = self.font_size.unwrap_or(*font_size);
+                Rect::new(*x, baseline_y - sz * 1.15, *max_width, sz * 1.45)
+            }
+            FieldKind::Checkbox { rect, .. } => *rect,
+        }
+    }
+
+    /// Whether this field has user-entered content that should be rendered/exported.
+    pub fn has_content(&self) -> bool {
+        match &self.kind {
+            FieldKind::Checkbox { checked, .. } => *checked,
+            _ => !self.text.is_empty(),
+        }
+    }
+
+    /// Toggle checked state if this is a checkbox; returns `true` if toggled.
+    pub fn toggle_checkbox(&mut self) -> bool {
+        if let FieldKind::Checkbox { checked, .. } = &mut self.kind {
+            *checked = !*checked;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Translate the field geometry by `(dx, dy)` in PDF points.
+    pub fn translate(&mut self, dx: f64, dy: f64) {
+        match &mut self.kind {
+            FieldKind::Comb { boxes } => {
+                for b in boxes {
+                    b.x += dx;
+                    b.y += dy;
+                }
+            }
+            FieldKind::Line {
+                x_start,
+                x_end,
+                baseline_y,
+                ..
+            } => {
+                *x_start += dx;
+                *x_end += dx;
+                *baseline_y += dy;
+            }
+            FieldKind::FreeText { x, baseline_y, .. } => {
+                *x += dx;
+                *baseline_y += dy;
+            }
+            FieldKind::Checkbox { rect, .. } => {
+                rect.x += dx;
+                rect.y += dy;
+            }
+        }
+    }
+
+    /// Resize this field relative to its pre-drag snapshot `orig` by dragging `handle` by `(dx, dy)` PDF points.
+    pub fn resize_from(&mut self, orig: &FormField, handle: ResizeHandle, dx: f64, dy: f64) {
+        let orig_bb = orig.bounding_rect();
+        let moves_left = matches!(
+            handle,
+            ResizeHandle::NorthWest | ResizeHandle::West | ResizeHandle::SouthWest
+        );
+        let moves_right = matches!(
+            handle,
+            ResizeHandle::NorthEast | ResizeHandle::East | ResizeHandle::SouthEast
+        );
+        let moves_top = matches!(
+            handle,
+            ResizeHandle::NorthWest | ResizeHandle::North | ResizeHandle::NorthEast
+        );
+        let moves_bottom = matches!(
+            handle,
+            ResizeHandle::SouthWest | ResizeHandle::South | ResizeHandle::SouthEast
+        );
+
+        let mut left = orig_bb.x + if moves_left { dx } else { 0.0 };
+        let mut right = orig_bb.right() + if moves_right { dx } else { 0.0 };
+        let mut top = orig_bb.y + if moves_top { dy } else { 0.0 };
+        let mut bottom = orig_bb.bottom() + if moves_bottom { dy } else { 0.0 };
+
+        match &orig.kind {
+            FieldKind::FreeText {
+                baseline_y,
+                font_size,
+                ..
+            } => {
+                let min_w = 20.0;
+                let min_h = 4.0 * 1.45;
+                let max_h = 36.0 * 1.45;
+                if moves_left {
+                    left = left.min(right - min_w);
+                }
+                if moves_right {
+                    right = right.max(left + min_w);
+                }
+                if moves_top {
+                    top = top.clamp(bottom - max_h, bottom - min_h);
+                }
+                if moves_bottom {
+                    bottom = bottom.clamp(top + min_h, top + max_h);
+                }
+
+                let new_w = (right - left).max(min_w);
+                if moves_top || moves_bottom {
+                    let new_h = (bottom - top).clamp(min_h, max_h);
+                    let new_sz = (new_h / 1.45).clamp(4.0, 36.0);
+                    let new_baseline_y = if moves_top && !moves_bottom {
+                        bottom - new_sz * 0.30
+                    } else {
+                        top + new_sz * 1.15
+                    };
+                    self.kind = FieldKind::FreeText {
+                        x: left,
+                        baseline_y: new_baseline_y,
+                        max_width: new_w,
+                        font_size: new_sz,
+                    };
+                    self.font_size = Some(new_sz);
+                } else {
+                    self.kind = FieldKind::FreeText {
+                        x: left,
+                        baseline_y: *baseline_y,
+                        max_width: new_w,
+                        font_size: *font_size,
+                    };
+                    self.font_size = orig.font_size;
+                }
+            }
+            FieldKind::Line { .. } => {
+                let min_w = 16.0;
+                let min_h = 10.0;
+                let max_h = 54.0;
+                if moves_left {
+                    left = left.min(right - min_w);
+                }
+                if moves_right {
+                    right = right.max(left + min_w);
+                }
+                if moves_top {
+                    top = top.clamp(bottom - max_h, bottom - min_h);
+                }
+                if moves_bottom {
+                    bottom = bottom.clamp(top + min_h, top + max_h);
+                }
+                let new_max_h = (bottom - top - 4.0).clamp(6.0, 50.0);
+                let new_baseline_y = bottom - 4.0;
+                self.kind = FieldKind::Line {
+                    x_start: left,
+                    x_end: right,
+                    baseline_y: new_baseline_y,
+                    max_height: new_max_h,
+                };
+                if moves_top || moves_bottom {
+                    self.font_size = Some((new_max_h * 0.72).clamp(4.0, 36.0));
+                } else {
+                    self.font_size = orig.font_size;
+                }
+            }
+            FieldKind::Comb { boxes } => {
+                let min_w = (boxes.len().max(1) as f64 * 6.0).max(8.0);
+                let min_h = 8.0;
+                if moves_left {
+                    left = left.min(right - min_w);
+                }
+                if moves_right {
+                    right = right.max(left + min_w);
+                }
+                if moves_top {
+                    top = top.min(bottom - min_h);
+                }
+                if moves_bottom {
+                    bottom = bottom.max(top + min_h);
+                }
+                let new_w = (right - left).max(min_w);
+                let new_h = (bottom - top).max(min_h);
+                let orig_w = orig_bb.width.max(1e-6);
+                let orig_h = orig_bb.height.max(1e-6);
+                let scaled_boxes: Vec<Rect> = boxes
+                    .iter()
+                    .map(|b| {
+                        let rx = (b.x - orig_bb.x) / orig_w;
+                        let ry = (b.y - orig_bb.y) / orig_h;
+                        let rw = b.width / orig_w;
+                        let rh = b.height / orig_h;
+                        Rect::new(left + rx * new_w, top + ry * new_h, rw * new_w, rh * new_h)
+                    })
+                    .collect();
+                self.kind = FieldKind::Comb {
+                    boxes: scaled_boxes,
+                };
+                self.font_size = orig.font_size;
+            }
+            FieldKind::Checkbox { checked, .. } => {
+                let min_dim = 6.0;
+                if moves_left {
+                    left = left.min(right - min_dim);
+                }
+                if moves_right {
+                    right = right.max(left + min_dim);
+                }
+                if moves_top {
+                    top = top.min(bottom - min_dim);
+                }
+                if moves_bottom {
+                    bottom = bottom.max(top + min_dim);
+                }
+                self.kind = FieldKind::Checkbox {
+                    rect: Rect::new(left, top, right - left, bottom - top),
+                    checked: *checked,
+                };
+            }
         }
     }
 
@@ -135,6 +362,7 @@ impl FormField {
     /// Returns `Some(cell_or_cursor_hint)`:
     /// - For `Comb`, returns `Some(cell_idx)`
     /// - For `Line` / `FreeText`, returns `Some(end_grapheme_index)`
+    /// - For `Checkbox`, returns `Some(0)`
     pub fn hit_test(&self, px: f64, py: f64) -> Option<usize> {
         match &self.kind {
             FieldKind::Comb { boxes } => {
@@ -166,6 +394,13 @@ impl FormField {
                     None
                 }
             }
+            FieldKind::Checkbox { rect, .. } => {
+                if rect.expanded(2.5, 2.5).contains(px, py) {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -177,11 +412,18 @@ impl FormField {
         match &self.kind {
             FieldKind::Comb { boxes } => boxes.len(),
             FieldKind::Line { .. } | FieldKind::FreeText { .. } => self.grapheme_len(),
+            FieldKind::Checkbox { .. } => 0,
         }
     }
 
     /// Insert text (single typed char or pasted string) at `cursor`, returning the updated cursor.
     pub fn insert_text(&mut self, cursor: usize, input: &str) -> usize {
+        if let FieldKind::Checkbox { checked, .. } = &mut self.kind {
+            if input.chars().any(|c| matches!(c, 'x' | 'X' | '✓' | '✔' | ' ')) {
+                *checked = !*checked;
+            }
+            return 0;
+        }
         let filtered: String = input
             .chars()
             .filter(|c| !c.is_control() || *c == ' ')
@@ -227,12 +469,17 @@ impl FormField {
                 self.text = graphemes.concat();
                 pos + count
             }
+            FieldKind::Checkbox { .. } => 0,
         }
     }
 
     /// Backspace at `cursor`, returning the updated cursor.
     pub fn backspace(&mut self, cursor: usize) -> usize {
-        match &self.kind {
+        match &mut self.kind {
+            FieldKind::Checkbox { checked, .. } => {
+                *checked = false;
+                0
+            }
             FieldKind::Comb { boxes } => {
                 let cap = boxes.len();
                 if cursor == 0 || cap == 0 {
@@ -268,7 +515,10 @@ impl FormField {
 
     /// Delete character at `cursor`.
     pub fn delete_at(&mut self, cursor: usize) {
-        match &self.kind {
+        match &mut self.kind {
+            FieldKind::Checkbox { checked, .. } => {
+                *checked = false;
+            }
             FieldKind::Comb { .. } => {
                 let mut cells: Vec<String> =
                     self.text.graphemes(true).map(|g| g.to_string()).collect();
@@ -291,9 +541,22 @@ impl FormField {
 
     pub fn kind_label(&self) -> String {
         match &self.kind {
-            FieldKind::Comb { boxes } => format!("Character boxes ({} cells)", boxes.len()),
+            FieldKind::Comb { boxes } => {
+                if boxes.len() == 1 {
+                    "Character box (1 cell)".to_string()
+                } else {
+                    format!("Character boxes ({} cells)", boxes.len())
+                }
+            }
             FieldKind::Line { .. } => "Text line".to_string(),
             FieldKind::FreeText { .. } => "Free text".to_string(),
+            FieldKind::Checkbox { checked, .. } => {
+                if *checked {
+                    "Checkbox (checked)".to_string()
+                } else {
+                    "Checkbox (unchecked)".to_string()
+                }
+            }
         }
     }
 }
@@ -304,36 +567,57 @@ fn trim_trailing_spaces(cells: &mut Vec<String>) {
     }
 }
 
-#[derive(Debug, Clone)]
+const MAX_UNDO_HISTORY: usize = 200;
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PageData {
     pub width: f64,
     pub height: f64,
     pub fields: Vec<FormField>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct UndoSnapshot {
+    pub pages: Vec<PageData>,
+    pub current_page: usize,
+    pub active_field_id: Option<u64>,
+    pub active_cursor: usize,
+    pub next_field_id: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DocumentModel {
     pub pdf_path: PathBuf,
+    /// Original PDF bytes cached on load so overwriting `pdf_path` and saving again never
+    /// double-stamps overlays or fails if the file on disk changes.
+    pub source_pdf_bytes: Option<Vec<u8>>,
     pub pages: Vec<PageData>,
     pub current_page: usize,
     pub active_field_id: Option<u64>,
     pub active_cursor: usize,
     pub default_font_index: usize,
+    pub default_font_size: Option<f64>,
     pub show_overlay: bool,
     pub next_field_id: u64,
+    undo_stack: Vec<UndoSnapshot>,
+    redo_stack: Vec<UndoSnapshot>,
 }
 
 impl DocumentModel {
     pub fn new(pdf_path: PathBuf, pages: Vec<PageData>) -> Self {
         let mut model = Self {
             pdf_path,
+            source_pdf_bytes: None,
             pages,
             current_page: 0,
             active_field_id: None,
             active_cursor: 0,
             default_font_index: 0,
+            default_font_size: None,
             show_overlay: true,
             next_field_id: 1,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         };
         for page in &mut model.pages {
             for f in &mut page.fields {
@@ -342,6 +626,73 @@ impl DocumentModel {
             }
         }
         model
+    }
+
+    pub fn with_source_bytes(mut self, bytes: Vec<u8>) -> Self {
+        self.source_pdf_bytes = Some(bytes);
+        self
+    }
+
+    pub fn snapshot(&self) -> UndoSnapshot {
+        UndoSnapshot {
+            pages: self.pages.clone(),
+            current_page: self.current_page,
+            active_field_id: self.active_field_id,
+            active_cursor: self.active_cursor,
+            next_field_id: self.next_field_id,
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snap: UndoSnapshot) {
+        self.pages = snap.pages;
+        self.current_page = snap.current_page.min(self.pages.len().saturating_sub(1));
+        self.active_field_id = snap.active_field_id;
+        self.active_cursor = snap.active_cursor;
+        self.next_field_id = snap.next_field_id;
+    }
+
+    pub fn push_undo_snapshot(&mut self, snap: UndoSnapshot) {
+        if self.undo_stack.last().is_some_and(|last| *last == snap) {
+            return;
+        }
+        self.undo_stack.push(snap);
+        if self.undo_stack.len() > MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn record_undo(&mut self) {
+        let snap = self.snapshot();
+        self.push_undo_snapshot(snap);
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let cur = self.snapshot();
+        self.redo_stack.push(cur);
+        self.restore_snapshot(prev);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let cur = self.snapshot();
+        self.undo_stack.push(cur);
+        self.restore_snapshot(next);
+        true
     }
 
     pub fn current_page_data(&self) -> Option<&PageData> {
@@ -372,6 +723,11 @@ impl DocumentModel {
         let id = self.next_field_id;
         self.next_field_id += 1;
         let font_index = self.default_font_index;
+        let font_size = if matches!(kind, FieldKind::Checkbox { .. }) {
+            None
+        } else {
+            self.default_font_size
+        };
         if let Some(page) = self.pages.get_mut(page_index) {
             page.fields.push(FormField {
                 id,
@@ -379,6 +735,7 @@ impl DocumentModel {
                 kind,
                 text: String::new(),
                 font_index,
+                font_size,
                 auto_detected,
             });
             sort_fields_reading_order(&mut page.fields);
@@ -386,16 +743,35 @@ impl DocumentModel {
         id
     }
 
+    pub fn field_mut(&mut self, field_id: u64) -> Option<&mut FormField> {
+        self.current_page_data_mut()?
+            .fields
+            .iter_mut()
+            .find(|f| f.id == field_id)
+    }
+
+    pub fn resort_current_page_fields(&mut self) {
+        if let Some(page) = self.current_page_data_mut() {
+            sort_fields_reading_order(&mut page.fields);
+        }
+    }
+
     pub fn remove_active_field(&mut self) -> bool {
         let Some(id) = self.active_field_id else {
             return false;
         };
+        self.remove_field_by_id(id)
+    }
+
+    pub fn remove_field_by_id(&mut self, id: u64) -> bool {
         if let Some(page) = self.current_page_data_mut() {
             let before = page.fields.len();
             page.fields.retain(|f| f.id != id);
             if page.fields.len() < before {
-                self.active_field_id = None;
-                self.active_cursor = 0;
+                if self.active_field_id == Some(id) {
+                    self.active_field_id = None;
+                    self.active_cursor = 0;
+                }
                 return true;
             }
         }
@@ -435,6 +811,7 @@ impl DocumentModel {
         self.active_cursor = match &field.kind {
             FieldKind::Comb { boxes } => field.grapheme_len().min(boxes.len()),
             FieldKind::Line { .. } | FieldKind::FreeText { .. } => field.grapheme_len(),
+            FieldKind::Checkbox { .. } => 0,
         };
     }
 

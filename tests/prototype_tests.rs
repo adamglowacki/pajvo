@@ -1,11 +1,13 @@
 use std::path::Path;
 
 use pajvo::analyzer::{analyze_pdf, detect_fields_from_primitives, Dot, HSeg, PagePrimitives, VSeg};
-use pajvo::exporter::export_filled_pdf;
+use pajvo::exporter::{export_filled_pdf, load_lopdf_document_from_bytes};
 use pajvo::fonts::AVAILABLE_FONTS;
-use pajvo::model::{sort_fields_reading_order, DocumentModel, FieldKind, FormField, Rect};
+use pajvo::model::{
+    sort_fields_reading_order, DocumentModel, FieldKind, FormField, PageData, Rect, ResizeHandle,
+};
 use pajvo::poppler_ffi::PopplerDocument;
-use pajvo::text_fit::render_field_text;
+use pajvo::text_fit::{field_base_font_size, line_cursor_x, render_field_text};
 
 fn create_visual_test_pdf(path: &Path) {
     let surface = cairo::PdfSurface::new(595.0, 842.0, path).expect("create PdfSurface");
@@ -85,6 +87,7 @@ fn every_character_fits_strictly_inside_its_comb_rectangle_for_all_fonts() {
             },
             text: tricky_text.to_string(),
             font_index: font_idx,
+            font_size: None,
             auto_detected: true,
         };
 
@@ -326,6 +329,7 @@ fn sort_fields_reading_order_handles_staircase_without_panic() {
             },
             text: String::new(),
             font_index: 0,
+            font_size: None,
             auto_detected: true,
         })
         .collect();
@@ -346,6 +350,7 @@ fn sort_fields_reading_order_handles_staircase_without_panic() {
             },
             text: String::new(),
             font_index: 0,
+            font_size: None,
             auto_detected: false,
         },
         FormField {
@@ -359,6 +364,7 @@ fn sort_fields_reading_order_handles_staircase_without_panic() {
             },
             text: String::new(),
             font_index: 0,
+            font_size: None,
             auto_detected: false,
         },
         FormField {
@@ -372,6 +378,7 @@ fn sort_fields_reading_order_handles_staircase_without_panic() {
             },
             text: String::new(),
             font_index: 0,
+            font_size: None,
             auto_detected: false,
         },
         FormField {
@@ -385,6 +392,7 @@ fn sort_fields_reading_order_handles_staircase_without_panic() {
             },
             text: String::new(),
             font_index: 0,
+            font_size: None,
             auto_detected: false,
         },
     ];
@@ -436,4 +444,490 @@ fn staircase_text_dots_pdf_analyzes_without_panic() {
     );
 
     let _ = std::fs::remove_file(&pdf_path);
+}
+
+#[test]
+fn detect_toggle_and_export_checkbox_crossmark() {
+    let tmp_dir = std::env::temp_dir().join("pajvo_test_run");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let input_pdf = tmp_dir.join("checkbox_input.pdf");
+    let output_pdf = tmp_dir.join("checkbox_filled.pdf");
+
+    {
+        let surface = cairo::PdfSurface::new(595.0, 842.0, &input_pdf).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+        cr.set_line_width(0.8);
+        // Standalone checkbox 1 (stroked)
+        cr.rectangle(70.0, 120.0, 16.0, 16.0);
+        cr.stroke().unwrap();
+        // Standalone checkbox 2 (drawn via thin filled bars after a dashed stroke)
+        cr.set_dash(&[2.0, 2.0], 0.0);
+        cr.move_to(70.0, 80.0);
+        cr.line_to(200.0, 80.0);
+        cr.stroke().unwrap();
+        // Keep dash active when filling thin border rectangles (fills must ignore PDF dash state)
+        cr.rectangle(70.0, 180.0, 14.0, 0.6);
+        cr.rectangle(70.0, 193.4, 14.0, 0.6);
+        cr.rectangle(70.0, 180.0, 0.6, 14.0);
+        cr.rectangle(83.4, 180.0, 0.6, 14.0);
+        cr.fill().unwrap();
+
+        cr.show_page().unwrap();
+        surface.finish();
+    }
+
+    let poppler = PopplerDocument::open(&input_pdf).expect("open checkbox PDF");
+    let pages = analyze_pdf(&input_pdf, &poppler).expect("analyze checkbox PDF");
+    let checkboxes: Vec<_> = pages[0]
+        .fields
+        .iter()
+        .filter(|f| matches!(f.kind, FieldKind::Checkbox { .. }))
+        .collect();
+    assert_eq!(
+        checkboxes.len(),
+        2,
+        "Expected both standalone checkboxes to be detected, got {:?}",
+        pages[0].fields
+    );
+
+    // Check only the first checkbox and export; verify dark crossmark pixels appear inside box 1
+    // while box 2 remains blank inside.
+    let mut model = DocumentModel::new(input_pdf.clone(), pages);
+    let mut toggled = 0;
+    for f in &mut model.pages[0].fields {
+        if matches!(f.kind, FieldKind::Checkbox { .. }) {
+            if toggled == 0 {
+                assert!(f.toggle_checkbox());
+                assert!(f.has_content());
+            } else {
+                assert!(!f.has_content());
+            }
+            toggled += 1;
+        }
+    }
+
+    export_filled_pdf(&model, &output_pdf).expect("export checkbox PDF");
+    let exported = PopplerDocument::open(&output_pdf).expect("open exported checkbox PDF");
+    let page = exported.page(0).unwrap();
+    let dpi = 144.0;
+    let scale = dpi / 72.0;
+    let (w, h, gray) = page.render_grayscale(dpi).unwrap();
+
+    let count_dark_inside = |rect: Rect| -> usize {
+        let x0 = ((rect.x + 3.0) * scale).round() as usize;
+        let x1 = ((rect.right() - 3.0) * scale).round() as usize;
+        let y0 = ((rect.y + 3.0) * scale).round() as usize;
+        let y1 = ((rect.bottom() - 3.0) * scale).round() as usize;
+        let mut dark = 0;
+        for py in y0..y1.min(h) {
+            for px in x0..x1.min(w) {
+                if gray[py * w + px] < 180 {
+                    dark += 1;
+                }
+            }
+        }
+        dark
+    };
+
+    let dark_checked = count_dark_inside(Rect::new(70.0, 120.0, 16.0, 16.0));
+    let dark_unchecked = count_dark_inside(Rect::new(70.0, 180.0, 14.0, 14.0));
+    assert!(
+        dark_checked > 20,
+        "Expected crossmark ink inside checked box, found {} dark px",
+        dark_checked
+    );
+    assert_eq!(
+        dark_unchecked, 0,
+        "Expected unchecked box interior to stay empty, found {} dark px",
+        dark_unchecked
+    );
+
+    let _ = std::fs::remove_file(&input_pdf);
+    let _ = std::fs::remove_file(&output_pdf);
+}
+
+#[test]
+fn custom_font_size_and_field_translation_work_for_all_kinds() {
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 120).unwrap();
+    let cr = cairo::Context::new(&surface).unwrap();
+
+    let mut line = FormField {
+        id: 1,
+        page_index: 0,
+        kind: FieldKind::Line {
+            x_start: 40.0,
+            x_end: 200.0,
+            baseline_y: 80.0,
+            max_height: 16.0,
+        },
+        text: "Longer sample text".to_string(),
+        font_index: 0,
+        font_size: Some(6.0),
+        auto_detected: true,
+    };
+    let cursor_small = line_cursor_x(&cr, &line, line.grapheme_len());
+    assert!((field_base_font_size(&line) - 6.0).abs() < 1e-6);
+
+    line.font_size = Some(14.0);
+    let cursor_large = line_cursor_x(&cr, &line, line.grapheme_len());
+    assert!(
+        cursor_large > cursor_small + 20.0,
+        "Expected larger custom font size to advance caret further: small={}, large={}",
+        cursor_small,
+        cursor_large
+    );
+
+    // Moving the field shifts its geometry cleanly.
+    line.translate(15.0, -7.5);
+    match line.kind {
+        FieldKind::Line {
+            x_start,
+            x_end,
+            baseline_y,
+            ..
+        } => {
+            assert!((x_start - 55.0).abs() < 1e-6);
+            assert!((x_end - 215.0).abs() < 1e-6);
+            assert!((baseline_y - 72.5).abs() < 1e-6);
+        }
+        _ => panic!("expected Line"),
+    }
+}
+
+#[test]
+fn text_dotted_line_baseline_sits_at_dots_not_below_descender() {
+    let tmp_dir = std::env::temp_dir().join("pajvo_test_run");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let pdf_path = tmp_dir.join("dotted_baseline_test.pdf");
+
+    {
+        let surface = cairo::PdfSurface::new(595.0, 842.0, &pdf_path).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        let layout = pangocairo::functions::create_layout(&cr);
+        let mut desc = pango::FontDescription::new();
+        desc.set_family("Liberation Serif");
+        desc.set_absolute_size(12.0 * pango::SCALE as f64);
+        layout.set_font_description(Some(&desc));
+        layout.set_text("..................................................");
+        cr.move_to(60.0, 200.0);
+        pangocairo::functions::show_layout(&cr, &layout);
+        cr.show_page().unwrap();
+        surface.finish();
+    }
+
+    let poppler = PopplerDocument::open(&pdf_path).unwrap();
+    let pages = analyze_pdf(&pdf_path, &poppler).unwrap();
+    let pp = poppler.page(0).unwrap();
+    let dot_bottom = pp
+        .text_layout()
+        .into_iter()
+        .find(|(ch, _)| *ch == '.')
+        .map(|(_, r)| r.bottom())
+        .expect("dot layout rect");
+
+    let line_y = pages[0]
+        .fields
+        .iter()
+        .find_map(|f| match f.kind {
+            FieldKind::Line { baseline_y, .. } => Some(baseline_y),
+            _ => None,
+        })
+        .expect("detected dotted line");
+
+    // Baseline must sit clearly above the font descender bottom so entered text does not collide with dots.
+    assert!(
+        line_y < dot_bottom - 1.5,
+        "Expected line baseline ({:.2}) above dot descender bottom ({:.2})",
+        line_y,
+        dot_bottom
+    );
+
+    let _ = std::fs::remove_file(&pdf_path);
+}
+
+#[test]
+fn detect_single_cell_open_top_box_without_stealing_closed_checkbox() {
+    let tmp_dir = std::env::temp_dir().join("pajvo_test_run");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let pdf_path = tmp_dir.join("single_open_box.pdf");
+
+    {
+        let surface = cairo::PdfSurface::new(595.0, 842.0, &pdf_path).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+
+        // Single-cell open-top character box (`|_|`) drawn with thin filled bars like government forms
+        // (left wall, right wall, bottom bar; open on top).
+        cr.rectangle(206.0, 200.0, 0.5, 11.0);
+        cr.rectangle(222.5, 200.0, 0.5, 11.0);
+        cr.rectangle(206.0, 211.0, 17.0, 0.5);
+        cr.fill().unwrap();
+
+        // A closed standalone checkbox nearby (4 sides) must stay a Checkbox, not a 1-cell comb.
+        cr.set_line_width(0.8);
+        cr.rectangle(206.0, 260.0, 14.0, 14.0);
+        cr.stroke().unwrap();
+
+        cr.show_page().unwrap();
+        surface.finish();
+    }
+
+    let poppler = PopplerDocument::open(&pdf_path).expect("open single-open-box PDF");
+    let pages = analyze_pdf(&pdf_path, &poppler).expect("analyze single-open-box PDF");
+    let fields = &pages[0].fields;
+
+    let single_combs: Vec<_> = fields
+        .iter()
+        .filter(|f| matches!(&f.kind, FieldKind::Comb { boxes } if boxes.len() == 1))
+        .collect();
+    let checkboxes: Vec<_> = fields
+        .iter()
+        .filter(|f| matches!(f.kind, FieldKind::Checkbox { .. }))
+        .collect();
+
+    assert_eq!(
+        single_combs.len(),
+        1,
+        "Expected 1 single-cell open-top character box, got fields: {:?}",
+        fields
+    );
+    assert_eq!(
+        checkboxes.len(),
+        1,
+        "Expected closed square box to remain a Checkbox, got fields: {:?}",
+        fields
+    );
+
+    let _ = std::fs::remove_file(&pdf_path);
+}
+
+#[test]
+fn export_reopen_overwrite_and_recover_from_stale_prev_pointer() {
+    let tmp_dir = std::env::temp_dir().join("pajvo_test_run");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let pdf_path = tmp_dir.join("reexport_cycle.pdf");
+
+    create_visual_test_pdf(&pdf_path);
+
+    // Inject a stale `/Prev` into the trailer to simulate a linearized source PDF.
+    {
+        let mut doc = lopdf::Document::load(&pdf_path).unwrap();
+        doc.trailer.set("Prev", lopdf::Object::Integer(999999));
+        doc.save(&pdf_path).unwrap();
+    }
+
+    // Raw lopdf fails on the broken `/Prev`, while our resilient loader recovers cleanly.
+    let broken_bytes = std::fs::read(&pdf_path).unwrap();
+    assert!(
+        lopdf::Document::load_mem(&broken_bytes).is_err(),
+        "Expected raw lopdf to fail on bogus /Prev"
+    );
+    assert!(
+        load_lopdf_document_from_bytes(&broken_bytes).is_ok(),
+        "Expected resilient loader to recover from bogus /Prev"
+    );
+
+    // First session: fill text and overwrite `pdf_path` in place.
+    let pop1 = PopplerDocument::open(&pdf_path).unwrap();
+    let pages1 = analyze_pdf(&pdf_path, &pop1).unwrap();
+    let mut model1 = DocumentModel::new(pdf_path.clone(), pages1).with_source_bytes(broken_bytes);
+    let id1 = model1.add_field(
+        0,
+        FieldKind::FreeText {
+            x: 80.0,
+            baseline_y: 400.0,
+            max_width: 180.0,
+            font_size: 12.0,
+        },
+        false,
+    );
+    model1.field_mut(id1).unwrap().insert_text(0, "PASS_ONE");
+    export_filled_pdf(&model1, &pdf_path).expect("first overwrite export");
+
+    // Exported PDF must now have NO `/Prev` and load cleanly with raw lopdf.
+    let raw_after_1 = lopdf::Document::load(&pdf_path).expect("raw lopdf load after first export");
+    assert!(
+        !raw_after_1.trailer.has(b"Prev"),
+        "Exported PDF trailer must not retain stale /Prev"
+    );
+
+    // Second session: reopen the already-filled PDF, add more text on the same page,
+    // and overwrite the same file again — both PASS_ONE and PASS_TWO must survive!
+    let bytes2 = std::fs::read(&pdf_path).unwrap();
+    let pop2 = PopplerDocument::open(&pdf_path).unwrap();
+    let pages2 = analyze_pdf(&pdf_path, &pop2).unwrap();
+    let mut model2 = DocumentModel::new(pdf_path.clone(), pages2).with_source_bytes(bytes2);
+    let id2 = model2.add_field(
+        0,
+        FieldKind::FreeText {
+            x: 80.0,
+            baseline_y: 440.0,
+            max_width: 180.0,
+            font_size: 12.0,
+        },
+        false,
+    );
+    model2.field_mut(id2).unwrap().insert_text(0, "PASS_TWO");
+    export_filled_pdf(&model2, &pdf_path).expect("second overwrite export");
+
+    let pop3 = PopplerDocument::open(&pdf_path).unwrap();
+    let text: String = pop3
+        .page(0)
+        .unwrap()
+        .text_layout()
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    assert!(
+        text.contains("PASS_ONE"),
+        "Expected first-pass overlay text to survive re-export, got: {:?}",
+        text
+    );
+    assert!(
+        text.contains("PASS_TWO"),
+        "Expected second-pass overlay text to appear after re-export, got: {:?}",
+        text
+    );
+
+    let _ = std::fs::remove_file(&pdf_path);
+}
+
+#[test]
+fn undo_redo_and_field_resizing_work_across_field_kinds() {
+    let mut model = DocumentModel::new(
+        std::path::PathBuf::from("dummy.pdf"),
+        vec![PageData {
+            width: 595.0,
+            height: 842.0,
+            fields: Vec::new(),
+        }],
+    );
+
+    assert!(!model.can_undo());
+    assert!(!model.can_redo());
+
+    // 1. Add FreeText field
+    model.record_undo();
+    let ft_id = model.add_field(
+        0,
+        FieldKind::FreeText {
+            x: 100.0,
+            baseline_y: 200.0,
+            max_width: 120.0,
+            font_size: 12.0,
+        },
+        false,
+    );
+    model.active_field_id = Some(ft_id);
+    assert!(model.can_undo());
+
+    // 2. Type text
+    model.record_undo();
+    model.active_field_mut().unwrap().insert_text(0, "Hello");
+
+    // 3. Resize horizontally (East) and then corner (SouthEast)
+    let orig = model.active_field().unwrap().clone();
+    let orig_bb = orig.bounding_rect();
+    model.record_undo();
+    model
+        .active_field_mut()
+        .unwrap()
+        .resize_from(&orig, ResizeHandle::East, 60.0, 0.0);
+    let after_east = model.active_field().unwrap().bounding_rect();
+    assert!((after_east.width - (orig_bb.width + 60.0)).abs() < 1e-6);
+    assert!((after_east.height - orig_bb.height).abs() < 1e-6);
+
+    let orig2 = model.active_field().unwrap().clone();
+    model.record_undo();
+    model
+        .active_field_mut()
+        .unwrap()
+        .resize_from(&orig2, ResizeHandle::SouthEast, 20.0, 14.5);
+    let after_se = model.active_field().unwrap().clone();
+    assert!(after_se.bounding_rect().width > after_east.width + 15.0);
+    assert!(after_se.font_size.unwrap() > 18.0);
+
+    // 4. Delete field, then Undo restores it!
+    model.record_undo();
+    assert!(model.remove_active_field());
+    assert!(model.pages[0].fields.is_empty());
+
+    assert!(model.undo());
+    assert_eq!(model.pages[0].fields.len(), 1);
+    assert_eq!(model.active_field().unwrap().text, "Hello");
+    assert!(model.active_field().unwrap().font_size.unwrap() > 18.0);
+
+    // Undo corner resize -> back to East-resized width
+    assert!(model.undo());
+    assert!((model.active_field().unwrap().bounding_rect().width - 180.0).abs() < 1e-6);
+
+    // Undo East resize -> back to 120 width
+    assert!(model.undo());
+    assert!((model.active_field().unwrap().bounding_rect().width - 120.0).abs() < 1e-6);
+
+    // Undo typing -> empty text
+    assert!(model.undo());
+    assert_eq!(model.active_field().unwrap().text, "");
+
+    // Undo creation -> 0 fields
+    assert!(model.undo());
+    assert!(model.pages[0].fields.is_empty());
+    assert!(!model.can_undo());
+    assert!(model.can_redo());
+
+    // Redo restores creation and typing
+    assert!(model.redo());
+    assert_eq!(model.pages[0].fields.len(), 1);
+    assert!(model.redo());
+    assert_eq!(model.active_field().unwrap().text, "Hello");
+
+    // Verify Comb and Line resizing preserve invariants
+    let mut comb = FormField {
+        id: 10,
+        page_index: 0,
+        kind: FieldKind::Comb {
+            boxes: vec![
+                Rect::new(50.0, 100.0, 20.0, 20.0),
+                Rect::new(70.0, 100.0, 20.0, 20.0),
+            ],
+        },
+        text: "AB".to_string(),
+        font_index: 0,
+        font_size: None,
+        auto_detected: false,
+    };
+    let comb_orig = comb.clone();
+    comb.resize_from(&comb_orig, ResizeHandle::SouthEast, 40.0, 10.0);
+    assert!((comb.bounding_rect().width - 80.0).abs() < 1e-6);
+    assert!((comb.bounding_rect().height - 30.0).abs() < 1e-6);
+    if let FieldKind::Comb { boxes } = &comb.kind {
+        assert!((boxes[0].width - 40.0).abs() < 1e-6);
+        assert!((boxes[1].x - 90.0).abs() < 1e-6);
+    } else {
+        panic!("expected Comb");
+    }
+
+    let mut line = FormField {
+        id: 11,
+        page_index: 0,
+        kind: FieldKind::Line {
+            x_start: 60.0,
+            x_end: 160.0,
+            baseline_y: 300.0,
+            max_height: 16.0,
+        },
+        text: "Line".to_string(),
+        font_index: 0,
+        font_size: None,
+        auto_detected: true,
+    };
+    let line_orig = line.clone();
+    line.resize_from(&line_orig, ResizeHandle::West, -20.0, 0.0);
+    if let FieldKind::Line { x_start, x_end, .. } = line.kind {
+        assert!((x_start - 40.0).abs() < 1e-6);
+        assert!((x_end - 160.0).abs() < 1e-6);
+    } else {
+        panic!("expected Line");
+    }
 }

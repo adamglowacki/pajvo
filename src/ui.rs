@@ -9,9 +9,11 @@ use gtk::prelude::*;
 use crate::analyzer::analyze_pdf;
 use crate::exporter::export_filled_pdf;
 use crate::fonts::{get_font, AVAILABLE_FONTS};
-use crate::model::{DocumentModel, FieldKind, Rect};
+use crate::model::{DocumentModel, FieldKind, FormField, Rect, ResizeHandle, UndoSnapshot};
 use crate::poppler_ffi::PopplerDocument;
-use crate::text_fit::{line_cursor_x, render_field_text};
+use crate::text_fit::{
+    field_base_font_size, line_cursor_x, render_field_text, MAX_FONT_SIZE, MIN_FONT_SIZE,
+};
 
 const CANVAS_MARGIN: f64 = 28.0;
 
@@ -21,6 +23,24 @@ enum ToolMode {
     AddComb,
     AddLine,
     AddText,
+    AddCheckbox,
+}
+
+struct MoveDragState {
+    field_id: u64,
+    start_pdf: (f64, f64),
+    last_pdf: (f64, f64),
+    start_snapshot: UndoSnapshot,
+    moved: bool,
+}
+
+struct ResizeDragState {
+    field_id: u64,
+    handle: ResizeHandle,
+    start_pdf: (f64, f64),
+    orig_field: FormField,
+    start_snapshot: UndoSnapshot,
+    resized: bool,
 }
 
 struct PageCache {
@@ -35,9 +55,14 @@ struct AppState {
     zoom: f64,
     tool: ToolMode,
     hover_field_id: Option<u64>,
+    hover_handle: Option<ResizeHandle>,
+    hover_delete_badge: bool,
     drag_start: Option<(f64, f64)>,
     drag_current: Option<(f64, f64)>,
+    move_drag: Option<MoveDragState>,
+    resize_drag: Option<ResizeDragState>,
     cache: Option<PageCache>,
+    context_menu: Option<gtk::Menu>,
     updating_ui: bool,
 }
 
@@ -49,9 +74,14 @@ impl Default for AppState {
             zoom: 1.35,
             tool: ToolMode::Select,
             hover_field_id: None,
+            hover_handle: None,
+            hover_delete_badge: false,
             drag_start: None,
             drag_current: None,
+            move_drag: None,
+            resize_drag: None,
             cache: None,
+            context_menu: None,
             updating_ui: false,
         }
     }
@@ -63,11 +93,16 @@ struct UiHandles {
     header: gtk::HeaderBar,
     drawing_area: gtk::DrawingArea,
     save_btn: gtk::Button,
+    undo_btn: gtk::Button,
+    redo_btn: gtk::Button,
     prev_btn: gtk::Button,
     next_btn: gtk::Button,
     page_label: gtk::Label,
     zoom_label: gtk::Label,
     font_combo: gtk::ComboBoxText,
+    font_size_dec_btn: gtk::Button,
+    font_size_reset_btn: gtk::Button,
+    font_size_inc_btn: gtk::Button,
     overlay_toggle: gtk::ToggleButton,
     status_label: gtk::Label,
     delete_field_btn: gtk::Button,
@@ -142,6 +177,23 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
     overlay_toggle.set_tooltip_text(Some("Show or hide detected form field outlines"));
     header.pack_end(&overlay_toggle);
 
+    // Font size controls (linked A− / Auto / A+ buttons)
+    let font_size_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    font_size_box.style_context().add_class("linked");
+    let font_size_dec_btn = gtk::Button::with_label("A−");
+    font_size_dec_btn.set_tooltip_text(Some("Decrease font size for active field (Ctrl+[)"));
+    font_size_dec_btn.set_sensitive(false);
+    let font_size_reset_btn = gtk::Button::with_label("Auto");
+    font_size_reset_btn.set_tooltip_text(Some("Font size — click to reset to automatic"));
+    font_size_reset_btn.set_sensitive(false);
+    let font_size_inc_btn = gtk::Button::with_label("A+");
+    font_size_inc_btn.set_tooltip_text(Some("Increase font size for active field (Ctrl+])"));
+    font_size_inc_btn.set_sensitive(false);
+    font_size_box.pack_start(&font_size_dec_btn, false, false, 0);
+    font_size_box.pack_start(&font_size_reset_btn, false, false, 0);
+    font_size_box.pack_start(&font_size_inc_btn, false, false, 0);
+    header.pack_end(&font_size_box);
+
     // Font selector (up to 5 fonts, including monospaced)
     let font_combo = gtk::ComboBoxText::new();
     for f in AVAILABLE_FONTS {
@@ -163,7 +215,7 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
 
     let mode_select = gtk::RadioButton::with_label("Fill");
     mode_select.set_mode(false);
-    mode_select.set_tooltip_text(Some("Click any detected box or line and type"));
+    mode_select.set_tooltip_text(Some("Click any field to type or toggle checkbox; drag to move"));
 
     let mode_comb = gtk::RadioButton::with_label_from_widget(&mode_select, "+ Comb");
     mode_comb.set_mode(false);
@@ -175,21 +227,42 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
 
     let mode_text = gtk::RadioButton::with_label_from_widget(&mode_select, "+ Text");
     mode_text.set_mode(false);
-    mode_text.set_tooltip_text(Some("Click anywhere on the page to place freeform text"));
+    mode_text.set_tooltip_text(Some("Click or drag anywhere on the page to place freeform text"));
+
+    let mode_checkbox = gtk::RadioButton::with_label_from_widget(&mode_select, "+ Check");
+    mode_checkbox.set_mode(false);
+    mode_checkbox.set_tooltip_text(Some("Click or drag over a checkbox to place a crossmark box"));
 
     mode_box.pack_start(&mode_select, false, false, 0);
     mode_box.pack_start(&mode_comb, false, false, 0);
     mode_box.pack_start(&mode_line, false, false, 0);
     mode_box.pack_start(&mode_text, false, false, 0);
+    mode_box.pack_start(&mode_checkbox, false, false, 0);
     tool_bar.pack_start(&mode_box, false, false, 0);
 
-    let delete_field_btn = gtk::Button::with_label("Remove Field");
+    // Undo / Redo linked buttons
+    let undo_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    undo_box.style_context().add_class("linked");
+    let undo_btn = gtk::Button::with_label("↶ Undo");
+    undo_btn.set_sensitive(false);
+    undo_btn.set_tooltip_text(Some("Undo last action (Ctrl+Z)"));
+    let redo_btn = gtk::Button::with_label("↷ Redo");
+    redo_btn.set_sensitive(false);
+    redo_btn.set_tooltip_text(Some("Redo last undone action (Ctrl+Shift+Z / Ctrl+Y)"));
+    undo_box.pack_start(&undo_btn, false, false, 0);
+    undo_box.pack_start(&redo_btn, false, false, 0);
+    tool_bar.pack_start(&undo_box, false, false, 0);
+
+    let delete_field_btn = gtk::Button::with_label("Delete Field");
+    delete_field_btn.style_context().add_class("destructive-action");
     delete_field_btn.set_sensitive(false);
-    delete_field_btn.set_tooltip_text(Some("Remove the currently selected field"));
+    delete_field_btn.set_tooltip_text(Some(
+        "Delete the selected field (Ctrl+Delete, right-click, or click × on field)",
+    ));
     tool_bar.pack_start(&delete_field_btn, false, false, 0);
 
     let hint_label = gtk::Label::new(Some(
-        "Tip: Click a box or dotted line to type • Tab: next field • Ctrl+V: paste across boxes",
+        "Tip: Drag handles: resize • Drag/Alt+Arrows: move • × or Ctrl+Del: delete • Ctrl+Z: undo",
     ));
     hint_label.set_halign(gtk::Align::End);
     hint_label.style_context().add_class("dim-label");
@@ -233,16 +306,37 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
         header,
         drawing_area: drawing_area.clone(),
         save_btn,
+        undo_btn: undo_btn.clone(),
+        redo_btn: redo_btn.clone(),
         prev_btn: prev_btn.clone(),
         next_btn: next_btn.clone(),
         page_label,
         zoom_label,
         font_combo: font_combo.clone(),
+        font_size_dec_btn: font_size_dec_btn.clone(),
+        font_size_reset_btn: font_size_reset_btn.clone(),
+        font_size_inc_btn: font_size_inc_btn.clone(),
         overlay_toggle: overlay_toggle.clone(),
         status_label,
         delete_field_btn: delete_field_btn.clone(),
         mode_select: mode_select.clone(),
     };
+
+    // Wire Undo / Redo buttons
+    {
+        let state = state.clone();
+        let ui = ui.clone();
+        undo_btn.connect_clicked(move |_| {
+            perform_undo(&state, &ui);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui = ui.clone();
+        redo_btn.connect_clicked(move |_| {
+            perform_redo(&state, &ui);
+        });
+    }
 
     // Wire Open button
     {
@@ -277,6 +371,8 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
                     }
                 }
                 st.cache = None;
+                st.move_drag = None;
+                st.resize_drag = None;
             }
             refresh_ui(&state, &ui);
         });
@@ -295,6 +391,8 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
                     }
                 }
                 st.cache = None;
+                st.move_drag = None;
+                st.resize_drag = None;
             }
             refresh_ui(&state, &ui);
         });
@@ -340,8 +438,12 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
                 }
                 if let Some(m) = st.model.as_mut() {
                     m.default_font_index = idx;
-                    if let Some(f) = m.active_field_mut() {
-                        f.font_index = idx;
+                    let needs_change = m.active_field().is_some_and(|f| f.font_index != idx);
+                    if needs_change {
+                        m.record_undo();
+                        if let Some(f) = m.active_field_mut() {
+                            f.font_index = idx;
+                        }
                     }
                 }
             }
@@ -351,18 +453,46 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
         });
     }
 
+    // Font size controls
+    {
+        let state = state.clone();
+        let ui = ui.clone();
+        font_size_dec_btn.connect_clicked(move |_| adjust_font_size(&state, &ui, -1));
+    }
+    {
+        let state = state.clone();
+        let ui = ui.clone();
+        font_size_reset_btn.connect_clicked(move |_| reset_font_size(&state, &ui));
+    }
+    {
+        let state = state.clone();
+        let ui = ui.clone();
+        font_size_inc_btn.connect_clicked(move |_| adjust_font_size(&state, &ui, 1));
+    }
+
     // Tool mode radio buttons
     for (btn, mode) in [
         (&mode_select, ToolMode::Select),
         (&mode_comb, ToolMode::AddComb),
         (&mode_line, ToolMode::AddLine),
         (&mode_text, ToolMode::AddText),
+        (&mode_checkbox, ToolMode::AddCheckbox),
     ] {
         let state = state.clone();
         let ui = ui.clone();
         btn.connect_toggled(move |b| {
             if b.is_active() {
-                state.borrow_mut().tool = mode;
+                {
+                    let mut st = state.borrow_mut();
+                    st.tool = mode;
+                    st.hover_handle = None;
+                    st.hover_delete_badge = false;
+                }
+                if mode == ToolMode::Select {
+                    set_canvas_cursor(&ui.drawing_area, None);
+                } else {
+                    set_canvas_cursor(&ui.drawing_area, Some("crosshair"));
+                }
                 refresh_status(&state, &ui);
                 ui.drawing_area.grab_focus();
             }
@@ -374,14 +504,7 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
         let state = state.clone();
         let ui = ui.clone();
         delete_field_btn.connect_clicked(move |_| {
-            {
-                let mut st = state.borrow_mut();
-                if let Some(m) = st.model.as_mut() {
-                    m.remove_active_field();
-                }
-            }
-            refresh_ui(&state, &ui);
-            ui.drawing_area.grab_focus();
+            delete_active_field(&state, &ui);
         });
     }
 
@@ -394,33 +517,133 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
         });
     }
 
-    // Canvas pointer motion (hover highlight + drag preview)
+    // Canvas pointer motion (field resizing + dragging + hover highlight + creation drag preview)
     {
         let state = state.clone();
+        let ui = ui.clone();
         drawing_area.connect_motion_notify_event(move |da, ev| {
             let (wx, wy) = ev.position();
             let mut needs_redraw = false;
+            let mut resized_live = false;
+            let mut cursor_hint: Option<&'static str> = None;
             {
                 let mut st = state.borrow_mut();
-                if let Some((px, py)) = widget_to_pdf(da, &st, wx, wy) {
-                    if st.drag_start.is_some() {
-                        st.drag_current = Some((px, py));
-                        needs_redraw = true;
-                    } else if st.tool == ToolMode::Select {
-                        let new_hover = st.model.as_ref().and_then(|m| {
-                            m.current_page_data().and_then(|p| {
-                                p.fields
-                                    .iter()
-                                    .find(|f| f.hit_test(px, py).is_some())
-                                    .map(|f| f.id)
-                            })
+                if st.resize_drag.is_some() {
+                    if let Some((px, py)) = widget_to_pdf_clamped(da, &st, wx, wy) {
+                        let resize_op = st.resize_drag.as_mut().and_then(|rd| {
+                            let dx = px - rd.start_pdf.0;
+                            let dy = py - rd.start_pdf.1;
+                            if !rd.resized && dx.hypot(dy) >= 1.5 {
+                                rd.resized = true;
+                            }
+                            if rd.resized {
+                                Some((rd.field_id, rd.handle, rd.orig_field.clone(), dx, dy))
+                            } else {
+                                None
+                            }
                         });
-                        if new_hover != st.hover_field_id {
-                            st.hover_field_id = new_hover;
+                        if let Some((fid, handle, orig, dx, dy)) = resize_op {
+                            cursor_hint = Some(resize_handle_cursor(handle));
+                            if let Some(m) = st.model.as_mut() {
+                                if let Some(f) = m.field_mut(fid) {
+                                    f.resize_from(&orig, handle, dx, dy);
+                                }
+                            }
+                            needs_redraw = true;
+                            resized_live = true;
+                        }
+                    }
+                } else if st.move_drag.is_some() {
+                    if let Some((px, py)) = widget_to_pdf_clamped(da, &st, wx, wy) {
+                        let drag_delta = st.move_drag.as_mut().and_then(|md| {
+                            if !md.moved
+                                && (px - md.start_pdf.0).hypot(py - md.start_pdf.1) >= 4.0
+                            {
+                                md.moved = true;
+                            }
+                            if md.moved {
+                                let dx = px - md.last_pdf.0;
+                                let dy = py - md.last_pdf.1;
+                                md.last_pdf = (px, py);
+                                Some((md.field_id, dx, dy))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((fid, dx, dy)) = drag_delta {
+                            cursor_hint = Some("grabbing");
+                            if let Some(m) = st.model.as_mut() {
+                                if let Some(f) = m.field_mut(fid) {
+                                    f.translate(dx, dy);
+                                }
+                            }
                             needs_redraw = true;
                         }
                     }
+                } else if st.drag_start.is_some() {
+                    cursor_hint = Some("crosshair");
+                    if let Some((px, py)) = widget_to_pdf_clamped(da, &st, wx, wy) {
+                        st.drag_current = Some((px, py));
+                        needs_redraw = true;
+                    }
+                } else if st.tool == ToolMode::Select {
+                    let zoom = st.zoom;
+                    let (new_del, new_handle, new_hover) =
+                        if let Some((px, py)) = widget_to_pdf(da, &st, wx, wy) {
+                            let active_hit = st.model.as_ref().and_then(|m| {
+                                let p = m.current_page_data()?;
+                                let f = m.active_field()?;
+                                if hit_test_delete_badge(f, p.width, p.height, zoom, px, py) {
+                                    return Some((true, None));
+                                }
+                                if let Some(h) = hit_test_resize_handle(f, zoom, px, py) {
+                                    return Some((false, Some(h)));
+                                }
+                                None
+                            });
+                            if let Some((is_del, h)) = active_hit {
+                                (is_del, h, st.model.as_ref().and_then(|m| m.active_field_id))
+                            } else {
+                                let hover = st.model.as_ref().and_then(|m| {
+                                    m.current_page_data().and_then(|p| {
+                                        p.fields
+                                            .iter()
+                                            .find(|f| f.hit_test(px, py).is_some())
+                                            .map(|f| f.id)
+                                    })
+                                });
+                                (false, None, hover)
+                            }
+                        } else {
+                            (false, None, None)
+                        };
+
+                    cursor_hint = if new_del {
+                        Some("pointer")
+                    } else if let Some(h) = new_handle {
+                        Some(resize_handle_cursor(h))
+                    } else if new_hover.is_some() {
+                        Some("grab")
+                    } else {
+                        None
+                    };
+
+                    if new_del != st.hover_delete_badge
+                        || new_handle != st.hover_handle
+                        || new_hover != st.hover_field_id
+                    {
+                        st.hover_delete_badge = new_del;
+                        st.hover_handle = new_handle;
+                        st.hover_field_id = new_hover;
+                        needs_redraw = true;
+                    }
+                } else {
+                    cursor_hint = Some("crosshair");
                 }
+            }
+            set_canvas_cursor(da, cursor_hint);
+            if resized_live {
+                refresh_status(&state, &ui);
             }
             if needs_redraw {
                 da.queue_draw();
@@ -429,14 +652,11 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
         });
     }
 
-    // Canvas button press
+    // Canvas button press (left click: select/move/resize/delete-badge/create; right click: context menu)
     {
         let state = state.clone();
         let ui = ui.clone();
         drawing_area.connect_button_press_event(move |da, ev| {
-            if ev.button() != 1 {
-                return glib::Propagation::Proceed;
-            }
             da.grab_focus();
             let (wx, wy) = ev.position();
             let click_pdf = {
@@ -447,64 +667,142 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
                 return glib::Propagation::Proceed;
             };
 
-            let tool = state.borrow().tool;
-            match tool {
-                ToolMode::Select => {
+            // Right-click opens field context menu (Delete Field, Reset Font Size)
+            if ev.button() == 3 {
+                let hit = {
+                    let st = state.borrow();
+                    st.model.as_ref().and_then(|m| {
+                        m.current_page_data().and_then(|p| {
+                            // Prefer active field if overlapping, otherwise first hit field.
+                            if let Some(active) = m.active_field() {
+                                if active.hit_test(px, py).is_some() {
+                                    return Some((active.id, active.grapheme_len()));
+                                }
+                            }
+                            p.fields
+                                .iter()
+                                .find_map(|f| f.hit_test(px, py).map(|c| (f.id, c)))
+                        })
+                    })
+                };
+                if let Some((fid, cursor)) = hit {
                     {
                         let mut st = state.borrow_mut();
                         if let Some(m) = st.model.as_mut() {
-                            let hit = m.current_page_data().and_then(|p| {
-                                p.fields
-                                    .iter()
-                                    .find_map(|f| f.hit_test(px, py).map(|c| (f.id, c)))
-                            });
-                            if let Some((fid, cursor)) = hit {
-                                m.active_field_id = Some(fid);
-                                m.active_cursor = cursor;
-                            } else {
-                                m.active_field_id = None;
-                                m.active_cursor = 0;
-                            }
+                            m.active_field_id = Some(fid);
+                            m.active_cursor = cursor;
                         }
                     }
                     refresh_ui(&state, &ui);
+                    show_field_context_menu(&state, &ui, fid);
+                    return glib::Propagation::Stop;
                 }
-                ToolMode::AddComb | ToolMode::AddLine => {
+                return glib::Propagation::Proceed;
+            }
+
+            if ev.button() != 1 {
+                return glib::Propagation::Proceed;
+            }
+
+            let tool = state.borrow().tool;
+            match tool {
+                ToolMode::Select => {
+                    let mut deleted_via_badge = false;
+                    {
+                        let mut st = state.borrow_mut();
+                        let zoom = st.zoom;
+
+                        // 1. Check inline `×` delete badge on the currently active field.
+                        let hit_delete_badge = st.model.as_ref().is_some_and(|m| {
+                            m.current_page_data()
+                                .zip(m.active_field())
+                                .is_some_and(|(p, f)| {
+                                    hit_test_delete_badge(f, p.width, p.height, zoom, px, py)
+                                })
+                        });
+                        if hit_delete_badge {
+                            if let Some(m) = st.model.as_mut() {
+                                m.record_undo();
+                                m.remove_active_field();
+                            }
+                            st.hover_delete_badge = false;
+                            st.hover_handle = None;
+                            st.move_drag = None;
+                            st.resize_drag = None;
+                            deleted_via_badge = true;
+                        } else {
+                            // 2. Check resize handles on the currently active field.
+                            let hit_handle = st.model.as_ref().and_then(|m| {
+                                let f = m.active_field()?;
+                                let handle = hit_test_resize_handle(f, zoom, px, py)?;
+                                Some((f.clone(), handle, m.snapshot()))
+                            });
+                            if let Some((orig_field, handle, start_snapshot)) = hit_handle {
+                                st.resize_drag = Some(ResizeDragState {
+                                    field_id: orig_field.id,
+                                    handle,
+                                    start_pdf: (px, py),
+                                    orig_field,
+                                    start_snapshot,
+                                    resized: false,
+                                });
+                                st.move_drag = None;
+                            } else {
+                                // 3. Regular field hit test (preferring active field if overlapping).
+                                let hit = st.model.as_ref().and_then(|m| {
+                                    let p = m.current_page_data()?;
+                                    if let Some(active) = m.active_field() {
+                                        if let Some(c) = active.hit_test(px, py) {
+                                            return Some((active.id, c));
+                                        }
+                                    }
+                                    p.fields
+                                        .iter()
+                                        .find_map(|f| f.hit_test(px, py).map(|c| (f.id, c)))
+                                });
+                                if let Some((fid, cursor)) = hit {
+                                    let start_snapshot = st.model.as_ref().map(|m| m.snapshot());
+                                    if let Some(m) = st.model.as_mut() {
+                                        m.active_field_id = Some(fid);
+                                        m.active_cursor = cursor;
+                                    }
+                                    if let Some(snap) = start_snapshot {
+                                        st.move_drag = Some(MoveDragState {
+                                            field_id: fid,
+                                            start_pdf: (px, py),
+                                            last_pdf: (px, py),
+                                            start_snapshot: snap,
+                                            moved: false,
+                                        });
+                                    }
+                                } else {
+                                    if let Some(m) = st.model.as_mut() {
+                                        m.active_field_id = None;
+                                        m.active_cursor = 0;
+                                    }
+                                    st.move_drag = None;
+                                }
+                                st.resize_drag = None;
+                            }
+                        }
+                    }
+                    if deleted_via_badge {
+                        set_canvas_cursor(da, None);
+                    }
+                    refresh_ui(&state, &ui);
+                }
+                ToolMode::AddComb | ToolMode::AddLine | ToolMode::AddText | ToolMode::AddCheckbox => {
                     let mut st = state.borrow_mut();
                     st.drag_start = Some((px, py));
                     st.drag_current = Some((px, py));
                     da.queue_draw();
-                }
-                ToolMode::AddText => {
-                    {
-                        let mut st = state.borrow_mut();
-                        if let Some(m) = st.model.as_mut() {
-                            let page_idx = m.current_page;
-                            let page_w = m.current_page_data().map(|p| p.width).unwrap_or(595.0);
-                            let id = m.add_field(
-                                page_idx,
-                                FieldKind::FreeText {
-                                    x: px,
-                                    baseline_y: py,
-                                    max_width: (page_w - px - 24.0).max(60.0),
-                                    font_size: 11.5,
-                                },
-                                false,
-                            );
-                            m.active_field_id = Some(id);
-                            m.active_cursor = 0;
-                        }
-                        st.tool = ToolMode::Select;
-                    }
-                    ui.mode_select.set_active(true);
-                    refresh_ui(&state, &ui);
                 }
             }
             glib::Propagation::Stop
         });
     }
 
-    // Canvas button release (completes manual Comb or Line drag creation)
+    // Canvas button release (completes field resize / move / checkbox click or manual field creation)
     {
         let state = state.clone();
         let ui = ui.clone();
@@ -512,6 +810,46 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
             if ev.button() != 1 {
                 return glib::Propagation::Proceed;
             }
+            let finished_resize = state.borrow_mut().resize_drag.take();
+            if let Some(rd) = finished_resize {
+                if rd.resized {
+                    let mut st = state.borrow_mut();
+                    if let Some(m) = st.model.as_mut() {
+                        m.push_undo_snapshot(rd.start_snapshot);
+                        m.resort_current_page_fields();
+                    }
+                }
+                refresh_ui(&state, &ui);
+                da.grab_focus();
+                return glib::Propagation::Stop;
+            }
+
+            let finished_move = state.borrow_mut().move_drag.take();
+            if let Some(md) = finished_move {
+                {
+                    let mut st = state.borrow_mut();
+                    if let Some(m) = st.model.as_mut() {
+                        if md.moved {
+                            m.push_undo_snapshot(md.start_snapshot);
+                            m.resort_current_page_fields();
+                        } else {
+                            let is_checkbox = m
+                                .field_mut(md.field_id)
+                                .is_some_and(|f| matches!(f.kind, FieldKind::Checkbox { .. }));
+                            if is_checkbox {
+                                m.push_undo_snapshot(md.start_snapshot);
+                                if let Some(f) = m.field_mut(md.field_id) {
+                                    f.toggle_checkbox();
+                                }
+                            }
+                        }
+                    }
+                }
+                refresh_ui(&state, &ui);
+                da.grab_focus();
+                return glib::Propagation::Stop;
+            }
+
             let (start, tool) = {
                 let mut st = state.borrow_mut();
                 let s = st.drag_start.take();
@@ -523,7 +861,7 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
             };
             let end_pdf = {
                 let st = state.borrow();
-                widget_to_pdf(da, &st, ev.position().0, ev.position().1)
+                widget_to_pdf_clamped(da, &st, ev.position().0, ev.position().1)
             };
             let Some((ex, ey)) = end_pdf else {
                 da.queue_draw();
@@ -550,6 +888,7 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
                             {
                                 let mut st = state.borrow_mut();
                                 if let Some(m) = st.model.as_mut() {
+                                    m.record_undo();
                                     let page_idx = m.current_page;
                                     let id = m.add_field(page_idx, FieldKind::Comb { boxes }, false);
                                     m.active_field_id = Some(id);
@@ -570,6 +909,7 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
                         {
                             let mut st = state.borrow_mut();
                             if let Some(m) = st.model.as_mut() {
+                                m.record_undo();
                                 let page_idx = m.current_page;
                                 let id = m.add_field(
                                     page_idx,
@@ -588,6 +928,82 @@ fn build_ui(app: &gtk::Application, initial_pdf: Option<PathBuf>) {
                         }
                         ui.mode_select.set_active(true);
                     }
+                    refresh_ui(&state, &ui);
+                }
+                ToolMode::AddText => {
+                    let w = (ex - sx).abs();
+                    let h = (ey - sy).abs();
+                    {
+                        let mut st = state.borrow_mut();
+                        if let Some(m) = st.model.as_mut() {
+                            m.record_undo();
+                            let page_idx = m.current_page;
+                            let page_w = m.current_page_data().map(|p| p.width).unwrap_or(595.0);
+                            let (x, baseline_y, max_width, font_size) = if w >= 15.0 {
+                                let sz = if h >= 10.0 {
+                                    (h / 1.45).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+                                } else {
+                                    11.5
+                                };
+                                let by = if h >= 10.0 {
+                                    sy.min(ey) + sz * 1.15
+                                } else {
+                                    (sy + ey) * 0.5
+                                };
+                                (sx.min(ex), by, w.max(20.0), sz)
+                            } else {
+                                (
+                                    ex,
+                                    ey,
+                                    (page_w - ex - 24.0).clamp(60.0, 220.0),
+                                    11.5,
+                                )
+                            };
+                            let id = m.add_field(
+                                page_idx,
+                                FieldKind::FreeText {
+                                    x,
+                                    baseline_y,
+                                    max_width,
+                                    font_size,
+                                },
+                                false,
+                            );
+                            m.active_field_id = Some(id);
+                            m.active_cursor = 0;
+                        }
+                        st.tool = ToolMode::Select;
+                    }
+                    ui.mode_select.set_active(true);
+                    refresh_ui(&state, &ui);
+                }
+                ToolMode::AddCheckbox => {
+                    let w = (ex - sx).abs();
+                    let h = (ey - sy).abs();
+                    let rect = if w >= 6.0 && h >= 6.0 {
+                        Rect::new(sx.min(ex), sy.min(ey), w, h)
+                    } else {
+                        Rect::new(ex - 7.0, ey - 7.0, 14.0, 14.0)
+                    };
+                    {
+                        let mut st = state.borrow_mut();
+                        if let Some(m) = st.model.as_mut() {
+                            m.record_undo();
+                            let page_idx = m.current_page;
+                            let id = m.add_field(
+                                page_idx,
+                                FieldKind::Checkbox {
+                                    rect,
+                                    checked: true,
+                                },
+                                false,
+                            );
+                            m.active_field_id = Some(id);
+                            m.active_cursor = 0;
+                        }
+                        st.tool = ToolMode::Select;
+                    }
+                    ui.mode_select.set_active(true);
                     refresh_ui(&state, &ui);
                 }
                 _ => {}
@@ -631,6 +1047,22 @@ fn handle_key_press(
                 prompt_export_pdf(state, ui);
                 return glib::Propagation::Stop;
             }
+            gdk::keys::constants::z | gdk::keys::constants::Z => {
+                if mods.contains(ModifierType::SHIFT_MASK) {
+                    perform_redo(state, ui);
+                } else {
+                    perform_undo(state, ui);
+                }
+                return glib::Propagation::Stop;
+            }
+            gdk::keys::constants::y | gdk::keys::constants::Y => {
+                perform_redo(state, ui);
+                return glib::Propagation::Stop;
+            }
+            gdk::keys::constants::Delete => {
+                delete_active_field(state, ui);
+                return glib::Propagation::Stop;
+            }
             gdk::keys::constants::v | gdk::keys::constants::V => {
                 let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
                 if let Some(text) = clipboard.wait_for_text() {
@@ -638,11 +1070,18 @@ fn handle_key_press(
                     {
                         let mut st = state.borrow_mut();
                         if let Some(m) = st.model.as_mut() {
+                            let snap = m.snapshot();
                             let cursor = m.active_cursor;
                             if let Some(f) = m.active_field_mut() {
+                                let before_text = f.text.clone();
+                                let before_kind = f.kind.clone();
                                 let new_cursor = f.insert_text(cursor, text.as_str());
+                                let mutated = f.text != before_text || f.kind != before_kind;
                                 m.active_cursor = new_cursor;
-                                changed = true;
+                                if mutated {
+                                    m.push_undo_snapshot(snap);
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -668,6 +1107,14 @@ fn handle_key_press(
                     st.cache = None;
                 }
                 refresh_ui(state, ui);
+                return glib::Propagation::Stop;
+            }
+            gdk::keys::constants::bracketleft => {
+                adjust_font_size(state, ui, -1);
+                return glib::Propagation::Stop;
+            }
+            gdk::keys::constants::bracketright => {
+                adjust_font_size(state, ui, 1);
                 return glib::Propagation::Stop;
             }
             _ => {}
@@ -700,10 +1147,23 @@ fn handle_key_press(
             st.tool = ToolMode::Select;
             st.drag_start = None;
             st.drag_current = None;
-            if let Some(m) = st.model.as_mut() {
+            if let Some(rd) = st.resize_drag.take() {
+                if let Some(m) = st.model.as_mut() {
+                    m.restore_snapshot(rd.start_snapshot);
+                }
+            } else if let Some(md) = st.move_drag.take() {
+                if md.moved {
+                    if let Some(m) = st.model.as_mut() {
+                        m.restore_snapshot(md.start_snapshot);
+                    }
+                }
+            } else if let Some(m) = st.model.as_mut() {
                 m.active_field_id = None;
             }
+            st.hover_handle = None;
+            st.hover_delete_badge = false;
         }
+        set_canvas_cursor(&ui.drawing_area, None);
         ui.mode_select.set_active(true);
         refresh_ui(state, ui);
         return glib::Propagation::Stop;
@@ -720,15 +1180,60 @@ fn handle_key_press(
         return glib::Propagation::Proceed;
     }
 
+    // Shift+Delete removes the currently selected field
+    if keyval == gdk::keys::constants::Delete && mods.contains(ModifierType::SHIFT_MASK) {
+        delete_active_field(state, ui);
+        return glib::Propagation::Stop;
+    }
+
+    // Alt + Arrow keys nudge the active field cleanly (Shift for 5 pt steps)
+    let alt = mods.contains(ModifierType::MOD1_MASK);
+    if alt && !ctrl {
+        let step = if mods.contains(ModifierType::SHIFT_MASK) {
+            5.0
+        } else {
+            1.0
+        };
+        let delta = match keyval {
+            gdk::keys::constants::Up => Some((0.0, -step)),
+            gdk::keys::constants::Down => Some((0.0, step)),
+            gdk::keys::constants::Left => Some((-step, 0.0)),
+            gdk::keys::constants::Right => Some((step, 0.0)),
+            _ => None,
+        };
+        if let Some((dx, dy)) = delta {
+            {
+                let mut st = state.borrow_mut();
+                if let Some(m) = st.model.as_mut() {
+                    m.record_undo();
+                    if let Some(f) = m.active_field_mut() {
+                        f.translate(dx, dy);
+                    }
+                    m.resort_current_page_fields();
+                }
+            }
+            refresh_status(state, ui);
+            ui.drawing_area.queue_draw();
+            return glib::Propagation::Stop;
+        }
+    }
+
     match keyval {
         gdk::keys::constants::BackSpace => {
             {
                 let mut st = state.borrow_mut();
                 if let Some(m) = st.model.as_mut() {
+                    let snap = m.snapshot();
                     let c = m.active_cursor;
                     if let Some(f) = m.active_field_mut() {
+                        let before_text = f.text.clone();
+                        let before_kind = f.kind.clone();
                         let nc = f.backspace(c);
+                        let mutated = f.text != before_text || f.kind != before_kind;
                         m.active_cursor = nc;
+                        if mutated {
+                            m.push_undo_snapshot(snap);
+                        }
                     }
                 }
             }
@@ -737,17 +1242,38 @@ fn handle_key_press(
             return glib::Propagation::Stop;
         }
         gdk::keys::constants::Delete => {
+            let mut deleted_field = false;
             {
                 let mut st = state.borrow_mut();
                 if let Some(m) = st.model.as_mut() {
-                    let c = m.active_cursor;
-                    if let Some(f) = m.active_field_mut() {
-                        f.delete_at(c);
+                    let is_empty_manual = m
+                        .active_field()
+                        .is_some_and(|f| !f.auto_detected && !f.has_content());
+                    if is_empty_manual {
+                        m.record_undo();
+                        m.remove_active_field();
+                        deleted_field = true;
+                    } else {
+                        let snap = m.snapshot();
+                        let c = m.active_cursor;
+                        if let Some(f) = m.active_field_mut() {
+                            let before_text = f.text.clone();
+                            let before_kind = f.kind.clone();
+                            f.delete_at(c);
+                            let mutated = f.text != before_text || f.kind != before_kind;
+                            if mutated {
+                                m.push_undo_snapshot(snap);
+                            }
+                        }
                     }
                 }
             }
-            refresh_status(state, ui);
-            ui.drawing_area.queue_draw();
+            if deleted_field {
+                refresh_ui(state, ui);
+            } else {
+                refresh_status(state, ui);
+                ui.drawing_area.queue_draw();
+            }
             return glib::Propagation::Stop;
         }
         gdk::keys::constants::Left => {
@@ -819,10 +1345,17 @@ fn handle_key_press(
                 {
                     let mut st = state.borrow_mut();
                     if let Some(m) = st.model.as_mut() {
+                        let snap = m.snapshot();
                         let c = m.active_cursor;
                         if let Some(f) = m.active_field_mut() {
+                            let before_text = f.text.clone();
+                            let before_kind = f.kind.clone();
                             let nc = f.insert_text(c, s);
+                            let mutated = f.text != before_text || f.kind != before_kind;
                             m.active_cursor = nc;
+                            if mutated {
+                                m.push_undo_snapshot(snap);
+                            }
                         }
                     }
                 }
@@ -852,6 +1385,285 @@ fn widget_to_pdf(da: &gtk::DrawingArea, st: &AppState, wx: f64, wy: f64) -> Opti
         return None;
     }
     Some(((wx - ox) / st.zoom, (wy - oy) / st.zoom))
+}
+
+fn widget_to_pdf_clamped(
+    da: &gtk::DrawingArea,
+    st: &AppState,
+    wx: f64,
+    wy: f64,
+) -> Option<(f64, f64)> {
+    let (ox, oy, scaled_w, scaled_h) = page_origin_in_widget(da, st)?;
+    let cx = wx.clamp(ox, ox + scaled_w);
+    let cy = wy.clamp(oy, oy + scaled_h);
+    Some(((cx - ox) / st.zoom, (cy - oy) / st.zoom))
+}
+
+fn set_canvas_cursor(da: &gtk::DrawingArea, cursor_name: Option<&str>) {
+    if let Some(win) = da.window() {
+        let cursor = cursor_name.and_then(|name| {
+            let display = win.display();
+            gdk::Cursor::from_name(&display, name)
+        });
+        win.set_cursor(cursor.as_ref());
+    }
+}
+
+fn resize_handle_cursor(handle: ResizeHandle) -> &'static str {
+    match handle {
+        ResizeHandle::NorthWest | ResizeHandle::SouthEast => "nwse-resize",
+        ResizeHandle::NorthEast | ResizeHandle::SouthWest => "nesw-resize",
+        ResizeHandle::East | ResizeHandle::West => "ew-resize",
+        ResizeHandle::North | ResizeHandle::South => "ns-resize",
+    }
+}
+
+fn field_resize_handles(field: &FormField, zoom: f64) -> Vec<(ResizeHandle, (f64, f64))> {
+    let bb = field.bounding_rect();
+    let sw = bb.width * zoom;
+    let sh = bb.height * zoom;
+    let mut handles = vec![
+        (ResizeHandle::NorthWest, (bb.x, bb.y)),
+        (ResizeHandle::NorthEast, (bb.right(), bb.y)),
+        (ResizeHandle::SouthEast, (bb.right(), bb.bottom())),
+        (ResizeHandle::SouthWest, (bb.x, bb.bottom())),
+    ];
+    if sh >= 18.0 {
+        handles.push((ResizeHandle::West, (bb.x, bb.center_y())));
+        handles.push((ResizeHandle::East, (bb.right(), bb.center_y())));
+    }
+    if sw >= 26.0 {
+        handles.push((ResizeHandle::North, (bb.center_x(), bb.y)));
+        handles.push((ResizeHandle::South, (bb.center_x(), bb.bottom())));
+    }
+    handles
+}
+
+fn hit_test_resize_handle(
+    field: &FormField,
+    zoom: f64,
+    px: f64,
+    py: f64,
+) -> Option<ResizeHandle> {
+    let hit_r = 6.5 / zoom;
+    field_resize_handles(field, zoom)
+        .into_iter()
+        .filter_map(|(h, (hx, hy))| {
+            let d = (px - hx).hypot(py - hy);
+            if d <= hit_r {
+                Some((h, d))
+            } else {
+                None
+            }
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(h, _)| h)
+}
+
+fn delete_badge_center(field: &FormField, page_w: f64, page_h: f64, zoom: f64) -> (f64, f64) {
+    let bb = field.bounding_rect();
+    let r = 7.5 / zoom;
+    let pad = 9.0 / zoom;
+    let cx = (bb.right() + pad).clamp(r + 2.0 / zoom, (page_w - r - 2.0 / zoom).max(r));
+    let cy = (bb.y - pad).clamp(r + 2.0 / zoom, (page_h - r - 2.0 / zoom).max(r));
+    (cx, cy)
+}
+
+fn hit_test_delete_badge(
+    field: &FormField,
+    page_w: f64,
+    page_h: f64,
+    zoom: f64,
+    px: f64,
+    py: f64,
+) -> bool {
+    let (cx, cy) = delete_badge_center(field, page_w, page_h, zoom);
+    let hit_r = 9.5 / zoom;
+    (px - cx).hypot(py - cy) <= hit_r
+}
+
+fn draw_active_field_controls(
+    cr: &cairo::Context,
+    field: &FormField,
+    page_w: f64,
+    page_h: f64,
+    zoom: f64,
+    hover_handle: Option<ResizeHandle>,
+    hover_delete_badge: bool,
+) {
+    let accent = match field.kind {
+        FieldKind::Comb { .. } => (0.11, 0.44, 0.90),
+        FieldKind::Line { .. } => (0.12, 0.62, 0.36),
+        FieldKind::FreeText { .. } => (0.55, 0.30, 0.82),
+        FieldKind::Checkbox { .. } => (0.85, 0.45, 0.10),
+    };
+
+    // Draw crisp resize handles sized in screen pixels so they stay comfortable at any zoom.
+    let half = 3.5 / zoom;
+    let lw = 1.2 / zoom;
+    for (handle, (hx, hy)) in field_resize_handles(field, zoom) {
+        let hovered = hover_handle == Some(handle);
+        if hovered {
+            cr.set_source_rgb(accent.0, accent.1, accent.2);
+        } else {
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+        }
+        cr.rectangle(hx - half, hy - half, half * 2.0, half * 2.0);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgb(accent.0, accent.1, accent.2);
+        cr.set_line_width(lw);
+        let _ = cr.stroke();
+    }
+
+    // Draw circular red `×` delete badge just outside the top-right corner of the active field.
+    let (cx, cy) = delete_badge_center(field, page_w, page_h, zoom);
+    let r = 7.5 / zoom;
+    if hover_delete_badge {
+        cr.set_source_rgba(0.92, 0.18, 0.18, 1.0);
+    } else {
+        cr.set_source_rgba(0.82, 0.22, 0.22, 0.92);
+    }
+    cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    cr.set_line_width(1.2 / zoom);
+    let _ = cr.stroke();
+
+    let arm = 3.0 / zoom;
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    cr.set_line_width(1.5 / zoom);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.move_to(cx - arm, cy - arm);
+    cr.line_to(cx + arm, cy + arm);
+    cr.move_to(cx + arm, cy - arm);
+    cr.line_to(cx - arm, cy + arm);
+    let _ = cr.stroke();
+}
+
+fn delete_active_field(state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
+    let mut deleted = false;
+    {
+        let mut st = state.borrow_mut();
+        if let Some(m) = st.model.as_mut() {
+            if m.active_field_id.is_some() {
+                m.record_undo();
+                deleted = m.remove_active_field();
+            }
+        }
+        if deleted {
+            st.hover_delete_badge = false;
+            st.hover_handle = None;
+            st.move_drag = None;
+            st.resize_drag = None;
+        }
+    }
+    if deleted {
+        set_canvas_cursor(&ui.drawing_area, None);
+        refresh_ui(state, ui);
+    }
+    ui.drawing_area.grab_focus();
+}
+
+fn perform_undo(state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
+    let mut changed = false;
+    {
+        let mut st = state.borrow_mut();
+        st.move_drag = None;
+        st.resize_drag = None;
+        st.drag_start = None;
+        st.drag_current = None;
+        st.hover_handle = None;
+        st.hover_delete_badge = false;
+        if let Some(m) = st.model.as_mut() {
+            let prev_page = m.current_page;
+            if m.undo() {
+                changed = true;
+                if m.current_page != prev_page {
+                    st.cache = None;
+                }
+            }
+        }
+    }
+    if changed {
+        set_canvas_cursor(&ui.drawing_area, None);
+        refresh_ui(state, ui);
+    }
+    ui.drawing_area.grab_focus();
+}
+
+fn perform_redo(state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
+    let mut changed = false;
+    {
+        let mut st = state.borrow_mut();
+        st.move_drag = None;
+        st.resize_drag = None;
+        st.drag_start = None;
+        st.drag_current = None;
+        st.hover_handle = None;
+        st.hover_delete_badge = false;
+        if let Some(m) = st.model.as_mut() {
+            let prev_page = m.current_page;
+            if m.redo() {
+                changed = true;
+                if m.current_page != prev_page {
+                    st.cache = None;
+                }
+            }
+        }
+    }
+    if changed {
+        set_canvas_cursor(&ui.drawing_area, None);
+        refresh_ui(state, ui);
+    }
+    ui.drawing_area.grab_focus();
+}
+
+fn show_field_context_menu(state: &Rc<RefCell<AppState>>, ui: &UiHandles, field_id: u64) {
+    let (has_custom_size, is_checkbox) = {
+        let st = state.borrow();
+        st.model
+            .as_ref()
+            .and_then(|m| m.current_page_data())
+            .and_then(|p| p.fields.iter().find(|f| f.id == field_id))
+            .map(|f| (f.font_size.is_some(), matches!(f.kind, FieldKind::Checkbox { .. })))
+            .unwrap_or((false, false))
+    };
+
+    let menu = gtk::Menu::new();
+
+    if !is_checkbox && has_custom_size {
+        let reset_item = gtk::MenuItem::with_label("Reset Font Size (Auto)");
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        reset_item.connect_activate(move |_| {
+            reset_font_size(&state_c, &ui_c);
+        });
+        menu.append(&reset_item);
+    }
+
+    let delete_item = gtk::MenuItem::with_label("Delete Field  (Ctrl+Delete)");
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        delete_item.connect_activate(move |_| {
+            {
+                let mut st = state_c.borrow_mut();
+                if let Some(m) = st.model.as_mut() {
+                    m.record_undo();
+                    m.remove_field_by_id(field_id);
+                }
+                st.hover_delete_badge = false;
+                st.hover_handle = None;
+            }
+            set_canvas_cursor(&ui_c.drawing_area, None);
+            refresh_ui(&state_c, &ui_c);
+            ui_c.drawing_area.grab_focus();
+        });
+    }
+    menu.append(&delete_item);
+    menu.show_all();
+    menu.popup_at_pointer(None);
+    state.borrow_mut().context_menu = Some(menu);
 }
 
 fn draw_canvas(da: &gtk::DrawingArea, cr: &cairo::Context, state: &Rc<RefCell<AppState>>) {
@@ -948,32 +1760,43 @@ fn draw_canvas(da: &gtk::DrawingArea, cr: &cairo::Context, state: &Rc<RefCell<Ap
                             ..
                         } => {
                             let cx = line_cursor_x(cr, field, model.active_cursor);
+                            let caret_h = field_base_font_size(field).max(max_height * 0.72);
                             cr.set_source_rgb(0.11, 0.44, 0.85);
                             cr.set_line_width(1.2);
-                            cr.move_to(cx, baseline_y - max_height * 0.8);
-                            cr.line_to(cx, baseline_y + 1.0);
+                            cr.move_to(cx, baseline_y - 2.0 - caret_h);
+                            cr.line_to(cx, baseline_y - 1.0);
                             let _ = cr.stroke();
                         }
-                        FieldKind::FreeText {
-                            baseline_y,
-                            font_size,
-                            ..
-                        } => {
+                        FieldKind::FreeText { baseline_y, .. } => {
                             let cx = line_cursor_x(cr, field, model.active_cursor);
+                            let sz = field_base_font_size(field);
                             cr.set_source_rgb(0.11, 0.44, 0.85);
                             cr.set_line_width(1.2);
-                            cr.move_to(cx, baseline_y - font_size);
+                            cr.move_to(cx, baseline_y - sz);
                             cr.line_to(cx, baseline_y + 2.0);
                             let _ = cr.stroke();
                         }
-                        FieldKind::Comb { .. } => {}
+                        FieldKind::Comb { .. } | FieldKind::Checkbox { .. } => {}
                     }
                 }
+            }
+
+            // Draw resize handles and inline `×` delete badge on top of the active field.
+            if let Some(active_field) = model.active_field() {
+                draw_active_field_controls(
+                    cr,
+                    active_field,
+                    page.width,
+                    page.height,
+                    zoom,
+                    st.hover_handle,
+                    st.hover_delete_badge,
+                );
             }
         }
     }
 
-    // Draw interactive drag preview when manually creating a comb or line
+    // Draw interactive drag preview when manually creating a comb, line, text box, or checkbox
     if let (Some((sx, sy)), Some((ex, ey))) = (st.drag_start, st.drag_current) {
         cr.set_source_rgba(0.11, 0.44, 0.85, 0.25);
         match st.tool {
@@ -991,6 +1814,38 @@ fn draw_canvas(da: &gtk::DrawingArea, cr: &cairo::Context, state: &Rc<RefCell<Ap
                 cr.set_line_width(1.8);
                 cr.move_to(sx.min(ex), y);
                 cr.line_to(sx.max(ex), y);
+                let _ = cr.stroke();
+            }
+            ToolMode::AddText => {
+                let w = (ex - sx).abs();
+                let h = (ey - sy).abs();
+                let r = if w >= 15.0 {
+                    let bh = if h >= 10.0 { h } else { 11.5 * 1.45 };
+                    let by = if h >= 10.0 { sy.min(ey) } else { (sy + ey) * 0.5 - 11.5 * 1.15 };
+                    Rect::new(sx.min(ex), by, w, bh)
+                } else {
+                    Rect::new(ex, ey - 11.5 * 1.15, 160.0, 11.5 * 1.45)
+                };
+                cr.set_source_rgba(0.55, 0.30, 0.82, 0.18);
+                cr.rectangle(r.x, r.y, r.width, r.height);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgb(0.55, 0.30, 0.82);
+                cr.set_line_width(1.2);
+                let _ = cr.stroke();
+            }
+            ToolMode::AddCheckbox => {
+                let w = (ex - sx).abs();
+                let h = (ey - sy).abs();
+                let r = if w >= 6.0 && h >= 6.0 {
+                    Rect::new(sx.min(ex), sy.min(ey), w, h)
+                } else {
+                    Rect::new(ex - 7.0, ey - 7.0, 14.0, 14.0)
+                };
+                cr.set_source_rgba(0.85, 0.45, 0.10, 0.22);
+                cr.rectangle(r.x, r.y, r.width, r.height);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgb(0.85, 0.45, 0.10);
+                cr.set_line_width(1.2);
                 let _ = cr.stroke();
             }
             _ => {}
@@ -1051,13 +1906,13 @@ fn draw_field_chrome(
             } else {
                 cr.set_source_rgba(0.12, 0.65, 0.38, 0.06);
             }
-            cr.rectangle(*x_start, baseline_y - h, x_end - x_start, h + 1.0);
+            cr.rectangle(*x_start, baseline_y - h, x_end - x_start, h);
             let _ = cr.fill();
 
             cr.set_source_rgba(0.12, 0.62, 0.36, if is_active { 0.95 } else { 0.55 });
             cr.set_line_width(if is_active { 1.3 } else { 0.8 });
-            cr.move_to(*x_start, *baseline_y + 0.5);
-            cr.line_to(*x_end, *baseline_y + 0.5);
+            cr.move_to(*x_start, *baseline_y);
+            cr.line_to(*x_end, *baseline_y);
             let _ = cr.stroke();
         }
         FieldKind::FreeText { .. } => {
@@ -1068,6 +1923,34 @@ fn draw_field_chrome(
             cr.set_source_rgba(0.55, 0.30, 0.82, if is_active { 0.9 } else { 0.45 });
             cr.set_line_width(0.8);
             cr.rectangle(b.x, b.y, b.width, b.height);
+            let _ = cr.stroke();
+        }
+        FieldKind::Checkbox { rect, .. } => {
+            let fill_alpha = if is_active {
+                0.20
+            } else if is_hover {
+                0.15
+            } else {
+                0.08
+            };
+            cr.set_source_rgba(0.85, 0.45, 0.10, fill_alpha);
+            cr.rectangle(rect.x, rect.y, rect.width, rect.height);
+            let _ = cr.fill();
+
+            cr.set_source_rgba(
+                0.85,
+                0.45,
+                0.10,
+                if is_active {
+                    0.95
+                } else if is_hover {
+                    0.75
+                } else {
+                    0.50
+                },
+            );
+            cr.set_line_width(if is_active { 1.4 } else { 0.8 });
+            cr.rectangle(rect.x, rect.y, rect.width, rect.height);
             let _ = cr.stroke();
         }
     }
@@ -1082,11 +1965,84 @@ fn adjust_zoom(state: &Rc<RefCell<AppState>>, ui: &UiHandles, delta: f64) {
     refresh_ui(state, ui);
 }
 
+fn adjust_font_size(state: &Rc<RefCell<AppState>>, ui: &UiHandles, dir: i32) {
+    {
+        let mut st = state.borrow_mut();
+        if let Some(m) = st.model.as_mut() {
+            if let Some(f) = m.active_field() {
+                if matches!(f.kind, FieldKind::Checkbox { .. }) {
+                    return;
+                }
+                let cur = field_base_font_size(f);
+                let step = if dir < 0 {
+                    if cur <= 10.5 { 0.5 } else { 1.0 }
+                } else if cur < 10.0 {
+                    0.5
+                } else {
+                    1.0
+                };
+                let next = (((cur + dir as f64 * step) * 2.0).round() * 0.5)
+                    .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                if f.font_size != Some(next) {
+                    m.record_undo();
+                    if let Some(f_mut) = m.active_field_mut() {
+                        f_mut.font_size = Some(next);
+                    }
+                }
+            } else {
+                let cur = m.default_font_size.unwrap_or(11.0);
+                let step = if dir < 0 {
+                    if cur <= 10.5 { 0.5 } else { 1.0 }
+                } else if cur < 10.0 {
+                    0.5
+                } else {
+                    1.0
+                };
+                let next = ((cur + dir as f64 * step) * 2.0).round() * 0.5;
+                m.default_font_size = Some(next.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE));
+            }
+        }
+    }
+    refresh_ui(state, ui);
+    ui.drawing_area.grab_focus();
+}
+
+fn reset_font_size(state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
+    {
+        let mut st = state.borrow_mut();
+        if let Some(m) = st.model.as_mut() {
+            if m.active_field().is_some() {
+                if m.active_field().is_some_and(|f| f.font_size.is_some()) {
+                    m.record_undo();
+                    if let Some(f) = m.active_field_mut() {
+                        f.font_size = None;
+                    }
+                }
+            } else {
+                m.default_font_size = None;
+            }
+        }
+    }
+    refresh_ui(state, ui);
+    ui.drawing_area.grab_focus();
+}
+
+fn format_pt(sz: f64) -> String {
+    if (sz - sz.round()).abs() < 0.05 {
+        format!("{} pt", sz.round() as i32)
+    } else {
+        format!("{:.1} pt", sz)
+    }
+}
+
 fn load_pdf_file(path: &Path, state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
     match PopplerDocument::open(path) {
         Ok(poppler) => match analyze_pdf(path, &poppler) {
             Ok(pages) => {
-                let model = DocumentModel::new(path.to_path_buf(), pages);
+                let mut model = DocumentModel::new(path.to_path_buf(), pages);
+                if let Ok(raw_bytes) = std::fs::read(path) {
+                    model = model.with_source_bytes(raw_bytes);
+                }
                 let total_fields = model.total_detected_fields();
                 let filename = path
                     .file_name()
@@ -1102,6 +2058,10 @@ fn load_pdf_file(path: &Path, state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
                     st.model = Some(model);
                     st.cache = None;
                     st.hover_field_id = None;
+                    st.hover_handle = None;
+                    st.hover_delete_badge = false;
+                    st.move_drag = None;
+                    st.resize_drag = None;
                 }
                 refresh_ui(state, ui);
                 ui.drawing_area.grab_focus();
@@ -1113,17 +2073,39 @@ fn load_pdf_file(path: &Path, state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
 }
 
 fn refresh_ui(state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
-    let (has_doc, page_idx, n_pages, page_size, zoom, active_font, has_active, overlay_on) = {
+    let (
+        has_doc,
+        page_idx,
+        n_pages,
+        page_size,
+        zoom,
+        active_font,
+        has_active,
+        overlay_on,
+        can_size_font,
+        font_size_label,
+    ) = {
         let st = state.borrow();
         if let Some(m) = st.model.as_ref() {
             let psize = m
                 .current_page_data()
                 .map(|p| (p.width, p.height))
                 .unwrap_or((595.0, 842.0));
-            let font_idx = m
-                .active_field()
-                .map(|f| f.font_index)
-                .unwrap_or(m.default_font_index);
+            let active = m.active_field();
+            let font_idx = active.map(|f| f.font_index).unwrap_or(m.default_font_index);
+            let (can_size, size_lbl) = match active {
+                Some(f) if matches!(f.kind, FieldKind::Checkbox { .. }) => {
+                    (false, "—".to_string())
+                }
+                Some(f) => match f.font_size {
+                    Some(sz) => (true, format_pt(sz)),
+                    None => (true, format!("Auto ({})", format_pt(field_base_font_size(f)))),
+                },
+                None => match m.default_font_size {
+                    Some(sz) => (true, format_pt(sz)),
+                    None => (true, "Auto".to_string()),
+                },
+            };
             (
                 true,
                 m.current_page,
@@ -1133,9 +2115,22 @@ fn refresh_ui(state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
                 font_idx,
                 m.active_field_id.is_some(),
                 m.show_overlay,
+                can_size,
+                size_lbl,
             )
         } else {
-            (false, 0, 0, (595.0, 842.0), st.zoom, 0, false, true)
+            (
+                false,
+                0,
+                0,
+                (595.0, 842.0),
+                st.zoom,
+                0,
+                false,
+                true,
+                false,
+                "Auto".to_string(),
+            )
         }
     };
 
@@ -1143,6 +2138,10 @@ fn refresh_ui(state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
     ui.prev_btn.set_sensitive(has_doc && page_idx > 0);
     ui.next_btn.set_sensitive(has_doc && page_idx + 1 < n_pages);
     ui.delete_field_btn.set_sensitive(has_active);
+    ui.font_size_dec_btn.set_sensitive(can_size_font);
+    ui.font_size_reset_btn.set_sensitive(can_size_font);
+    ui.font_size_inc_btn.set_sensitive(can_size_font);
+    ui.font_size_reset_btn.set_label(&font_size_label);
     ui.page_label.set_text(&if has_doc {
         format!("{} / {}", page_idx + 1, n_pages)
     } else {
@@ -1169,43 +2168,63 @@ fn refresh_ui(state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
 }
 
 fn refresh_status(state: &Rc<RefCell<AppState>>, ui: &UiHandles) {
-    let st = state.borrow();
-    let msg = match st.tool {
-        ToolMode::AddComb => "Add Comb: Drag a rectangle over a row of character boxes".to_string(),
-        ToolMode::AddLine => "Add Line: Drag horizontally along a dotted or solid line".to_string(),
-        ToolMode::AddText => "Add Text: Click anywhere on the page to start typing".to_string(),
-        ToolMode::Select => {
-            if let Some(m) = st.model.as_ref() {
-                if let Some(f) = m.active_field() {
-                    let font = get_font(f.font_index);
-                    match &f.kind {
-                        FieldKind::Comb { boxes } => format!(
-                            "{} — cell {} / {}  •  Font: {}",
-                            f.kind_label(),
-                            (m.active_cursor + 1).min(boxes.len()),
-                            boxes.len(),
-                            font.display_name
-                        ),
-                        _ => format!(
-                            "{} — {} chars  •  Font: {}",
-                            f.kind_label(),
-                            f.grapheme_len(),
-                            font.display_name
-                        ),
+    let (msg, can_undo, can_redo) = {
+        let st = state.borrow();
+        let can_undo = st.model.as_ref().is_some_and(|m| m.can_undo());
+        let can_redo = st.model.as_ref().is_some_and(|m| m.can_redo());
+        let msg = match st.tool {
+            ToolMode::AddComb => "Add Comb: Drag a rectangle over a row of character boxes".to_string(),
+            ToolMode::AddLine => "Add Line: Drag horizontally along a dotted or solid line".to_string(),
+            ToolMode::AddText => "Add Text: Click or drag anywhere on the page to place text".to_string(),
+            ToolMode::AddCheckbox => {
+                "Add Check: Click or drag over a checkbox to place a crossmark".to_string()
+            }
+            ToolMode::Select => {
+                if let Some(m) = st.model.as_ref() {
+                    if let Some(f) = m.active_field() {
+                        let font = get_font(f.font_index);
+                        let size_desc = match f.font_size {
+                            Some(sz) => format_pt(sz),
+                            None => format!("Auto {}", format_pt(field_base_font_size(f))),
+                        };
+                        match &f.kind {
+                            FieldKind::Comb { boxes } => format!(
+                                "{} — cell {} / {}  •  Font: {} ({})  •  Handles: resize  •  × / Ctrl+Del: delete",
+                                f.kind_label(),
+                                (m.active_cursor + 1).min(boxes.len()),
+                                boxes.len(),
+                                font.display_name,
+                                size_desc
+                            ),
+                            FieldKind::Checkbox { .. } => format!(
+                                "{} — click or Space/X to toggle  •  Handles: resize  •  × / Ctrl+Del: delete",
+                                f.kind_label()
+                            ),
+                            _ => format!(
+                                "{} — {} chars  •  Font: {} ({})  •  Handles: resize  •  × / Ctrl+Del: delete",
+                                f.kind_label(),
+                                f.grapheme_len(),
+                                font.display_name,
+                                size_desc
+                            ),
+                        }
+                    } else {
+                        let count = m.current_page_data().map(|p| p.fields.len()).unwrap_or(0);
+                        format!(
+                            "Page {}: {} form fields ready — click a field or press Tab to begin filling",
+                            m.current_page + 1,
+                            count
+                        )
                     }
                 } else {
-                    let count = m.current_page_data().map(|p| p.fields.len()).unwrap_or(0);
-                    format!(
-                        "Page {}: {} form fields ready — click a field or press Tab to begin filling",
-                        m.current_page + 1,
-                        count
-                    )
+                    "Ready — Open a PDF form to begin (Ctrl+O)".to_string()
                 }
-            } else {
-                "Ready — Open a PDF form to begin (Ctrl+O)".to_string()
             }
-        }
+        };
+        (msg, can_undo, can_redo)
     };
+    ui.undo_btn.set_sensitive(can_undo);
+    ui.redo_btn.set_sensitive(can_redo);
     ui.status_label.set_text(&msg);
 }
 
@@ -1307,7 +2326,7 @@ fn prompt_comb_box_count(parent: &gtk::ApplicationWindow, default_count: i32) ->
     content.set_spacing(8);
 
     let label = gtk::Label::new(Some("Number of character rectangles in this comb:"));
-    let spin = gtk::SpinButton::with_range(2.0, 60.0, 1.0);
+    let spin = gtk::SpinButton::with_range(1.0, 60.0, 1.0);
     spin.set_value(default_count as f64);
     spin.set_activates_default(true);
 
@@ -1316,7 +2335,7 @@ fn prompt_comb_box_count(parent: &gtk::ApplicationWindow, default_count: i32) ->
     dialog.show_all();
 
     let resp = dialog.run();
-    let count = spin.value_as_int().max(2) as usize;
+    let count = spin.value_as_int().max(1) as usize;
     dialog.close();
 
     if resp == gtk::ResponseType::Ok {
